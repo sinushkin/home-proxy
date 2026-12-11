@@ -2,8 +2,10 @@
 //! его порт, дыра на выданный им порт), а сам релей лишь перекладывает пакеты на настоящий сервер.
 //!
 //! Релей приходит к серверу сам — как VPS-клиент по своему GUID (`relays.txt` сервера), с белого
-//! или серого адреса: сервер никуда не ходит. По дырам релея к серверу идут служебные сообщения
-//! (`Control::Relay*`):
+//! или серого адреса. Если у релея белый IP и заданы порты знакомства, сервер одновременно так же
+//! приходит к релею: обе стороны ходят друг к другу одинаково, и где фильтр режет одно из
+//! направлений, работает набор каналов другого. По живым каналам любого из двух наборов идут
+//! служебные сообщения (`Control::Relay*`):
 //!
 //! ```text
 //!   релей → сервер   RelayHello { ip, порт знакомства }        раз в 30 с; пустой ip — адрес, с которого пришёл
@@ -30,7 +32,6 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use super::{lease_and_bind, Bootstrap, NAME_LEN};
-use crate::holes::PoolPolicy;
 use crate::auth::peer_name;
 use crate::discovery::Discovery;
 use crate::multilink::{AbortOnDrop, Control, LinkRegistry, LinkStatus, MultiLink, MultiLinkOptions};
@@ -63,6 +64,8 @@ const LIVENESS_CHECK: Duration = Duration::from_secs(1);
 const SESSION_IDLE: Duration = Duration::from_secs(120);
 /// Буфер под пакет: пакет в дыре не больше 1500 байт.
 const BUF: usize = 2048;
+/// Очередь служебных сообщений релея от обоих наборов каналов.
+const CONTROL_QUEUE: usize = 64;
 
 // ---------------------------------------------------------------------------------------------
 // Сервер
@@ -77,7 +80,7 @@ pub struct RelayInfo {
     pub public: Option<SocketAddr>,
     /// На связи (пакеты от релея за последние `SILENCE`): только такие уходят клиентам.
     pub alive: bool,
-    /// Дыры релея к серверу; `None` — связь с релеем не заведена.
+    /// Каналы с релеем (лучший из наборов); `None` — связь с релеем не заведена.
     pub link: Option<LinkStatus>,
 }
 
@@ -105,12 +108,31 @@ struct Inner {
     pending: HashMap<u32, oneshot::Sender<(u16, u16)>>,
 }
 
+#[derive(Default)]
 struct Entry {
-    /// Связь с релеем (его дыры к серверу); `Weak` — реестр не держит `MultiLink` живым.
-    link: Weak<MultiLink>,
+    /// Наборы каналов с релеем: которые начал он и (если сервер ходит к нему) которые начали мы.
+    links: Vec<Channels>,
     /// Порт знакомства релея для клиентов (из `RelayHello`).
     public: Option<SocketAddr>,
-    /// От релея недавно были пакеты (`SILENCE`): только такие — в списке для клиентов.
+}
+
+impl Entry {
+    /// На связи: в списке для клиентов только такие.
+    fn alive(&self) -> bool {
+        self.links.iter().any(|c| c.alive)
+    }
+
+    /// Набор, по которому говорить с релеем: из тех, где есть пакеты, — с большим числом каналов.
+    fn best(&self) -> Option<Arc<MultiLink>> {
+        self.links.iter().filter_map(|c| Some((c.alive, c.link.upgrade()?))).max_by_key(|(alive, l)| (*alive, l.live_count())).map(|(_, l)| l)
+    }
+}
+
+/// Один набор каналов с релеем.
+struct Channels {
+    /// `Weak` — реестр не держит `MultiLink` живым.
+    link: Weak<MultiLink>,
+    /// По набору недавно были пакеты (`SILENCE`).
     alive: bool,
 }
 
@@ -124,7 +146,7 @@ impl Relays {
         let mut relays: Vec<RelayInfo> = inner
             .relays
             .iter()
-            .map(|(name, e)| RelayInfo { name: name.clone(), public: e.public, alive: e.alive, link: e.link.upgrade().map(|l| l.status()) })
+            .map(|(name, e)| RelayInfo { name: name.clone(), public: e.public, alive: e.alive(), link: e.best().map(|l| l.status()) })
             .collect();
         relays.sort_by(|a, b| a.name.cmp(&b.name));
         relays
@@ -135,13 +157,15 @@ impl Relays {
     }
 
     fn expect(&self, name: &str) {
-        self.inner.lock().unwrap().relays.insert(name.to_string(), Entry { link: Weak::new(), public: None, alive: false });
+        self.inner.lock().unwrap().relays.insert(name.to_string(), Entry::default());
     }
 
-    fn attach(&self, name: &str, link: Weak<MultiLink>) {
-        if let Some(entry) = self.inner.lock().unwrap().relays.get_mut(name) {
-            entry.link = link;
-        }
+    /// Добавляет набор каналов релея; возвращает его номер для `set_alive`.
+    fn attach(&self, name: &str, link: Weak<MultiLink>) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.relays.entry(name.to_string()).or_default();
+        entry.links.push(Channels { link, alive: false });
+        entry.links.len() - 1
     }
 
     fn set_public(&self, name: &str, public: SocketAddr) {
@@ -156,24 +180,26 @@ impl Relays {
         }
     }
 
-    fn set_alive(&self, name: &str, alive: bool) {
+    fn set_alive(&self, name: &str, set: usize, alive: bool) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(entry) = inner.relays.get_mut(name)
-            && entry.alive != alive
-        {
-            if alive {
+        let Some(entry) = inner.relays.get_mut(name) else { return };
+        let before = entry.alive();
+        let Some(channels) = entry.links.get_mut(set) else { return };
+        channels.alive = alive;
+        let after = entry.alive();
+        if before != after {
+            if after {
                 log::info!("релей {name}: на связи");
             } else {
                 log::warn!("релей {name}: нет пакетов дольше {SILENCE:?} — убираем из списка клиентов");
             }
-            entry.alive = alive;
             drop(inner);
             self.changes.send_modify(|g| *g = g.wrapping_add(1));
         }
     }
 
     fn link(&self, name: &str) -> Option<Arc<MultiLink>> {
-        self.inner.lock().unwrap().relays.get(name)?.link.upgrade()
+        self.inner.lock().unwrap().relays.get(name)?.best()
     }
 
     /// Ответ клиенту на знакомство, пришедшее через релей `name`.
@@ -189,7 +215,7 @@ impl Relays {
         let (link, public, token, rx) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner.relays.get(name)?;
-            let (link, public) = (entry.link.upgrade()?, entry.public?);
+            let (link, public) = (entry.best()?, entry.public?);
             inner.next_token = inner.next_token.wrapping_add(1);
             let token = inner.next_token;
             let (tx, rx) = oneshot::channel();
@@ -219,7 +245,7 @@ impl Relays {
         let mut relays: Vec<String> = if share == 0 {
             Vec::new()
         } else {
-            inner.relays.values().filter(|e| e.alive).filter_map(|e| e.public.map(|a| a.to_string())).collect()
+            inner.relays.values().filter(|e| e.alive()).filter_map(|e| e.public.map(|a| a.to_string())).collect()
         };
         relays.sort();
         RelayOffer { relays, share: u32::from(share), valid_secs: VALID.as_secs() as u32 }
@@ -257,75 +283,61 @@ pub(crate) async fn announce(relays: Arc<Relays>, registry: Arc<Mutex<LinkRegist
     }
 }
 
-/// Каналов между сервером и релеем, когда сервер приходит к релею сам: не меньше и не больше.
-pub const LINK_MIN: usize = 50;
-pub const LINK_MAX: usize = 100;
-
-/// Настройки набора «сервер — релей» (одни и те же на обеих сторонах).
-pub fn link_options() -> MultiLinkOptions {
-    let defaults = MultiLinkOptions::default();
-    MultiLinkOptions { pool: PoolPolicy { min_active: LINK_MIN, max_total: LINK_MAX, ..defaults.pool }, ..defaults }
+/// Настройки набора «сервер — релей»: порт знакомства — новый на каждую попытку, чтобы пара
+/// портов, на которой фильтр уже видел «неверного» первого, не использовалась снова.
+fn channel_options(options: MultiLinkOptions) -> MultiLinkOptions {
+    MultiLinkOptions { fresh_knock_port: true, ..options }
 }
 
-/// Подключение релея к серверу (сторона сервера): его дыры и разбор его сообщений.
+/// Подключение релея к серверу (сторона сервера): наборы каналов и разбор сообщений релея.
 pub struct RelayLink {
-    pub link: Arc<MultiLink>,
-    _task: AbortOnDrop,
+    pub links: Vec<Arc<MultiLink>>,
+    _tasks: Vec<AbortOnDrop>,
 }
 
-/// Принимает релей `relay_id` на порту знакомства сервера (как клиента) и подключает его к
-/// реестру релеев: его клиентам можно вести дыры через него.
-pub async fn accept(
+/// Подключает релей `relay_id` к реестру релеев: принимает его на порту знакомства сервера (как
+/// клиента), а с `target` (белый IP релея и его порты знакомства) одновременно сам приходит к нему.
+pub async fn connect(
     bootstrap: &Bootstrap,
     public_ip: IpAddr,
     server_id: Uuid,
     relay_id: Uuid,
-    options: MultiLinkOptions,
-) -> Result<RelayLink> {
-    let discovery = Discovery::VpsServer { public_ip, bootstrap: bootstrap.clone() };
-    attach(bootstrap, discovery, server_id, relay_id, options).await
-}
-
-/// То же, но сервер сам приходит к релею с белым IP `ip` на случайные порты из `knock_ports`: все
-/// каналы начинает сервер.
-pub async fn dial(
-    bootstrap: &Bootstrap,
-    ip: IpAddr,
-    knock_ports: RangeInclusive<u16>,
-    server_id: Uuid,
-    relay_id: Uuid,
-    options: MultiLinkOptions,
-) -> Result<RelayLink> {
-    anyhow::ensure!(!knock_ports.is_empty(), "пустой диапазон портов знакомства релея");
-    attach(bootstrap, Discovery::VpsDial { ip, knock_ports }, server_id, relay_id, options).await
-}
-
-async fn attach(
-    bootstrap: &Bootstrap,
-    discovery: Discovery,
-    server_id: Uuid,
-    relay_id: Uuid,
+    target: Option<(IpAddr, RangeInclusive<u16>)>,
     options: MultiLinkOptions,
 ) -> Result<RelayLink> {
     let name = peer_name(&relay_id);
+    let mut discoveries = vec![(format!("релей {name}"), Discovery::VpsServer { public_ip, bootstrap: bootstrap.clone() })];
+    if let Some((ip, knock_ports)) = target {
+        anyhow::ensure!(!knock_ports.is_empty(), "пустой диапазон портов знакомства релея");
+        discoveries.push((format!("к релею {name}"), Discovery::VpsDial { ip, knock_ports }));
+    }
     // До старта: дырам релея сервер не шлёт разрешение релеев.
     bootstrap.relays.expect(&name);
-    let (link, _incoming) = MultiLink::start_discovery(
-        &format!("релей {name}"),
-        discovery,
-        server_id,
-        relay_id,
-        options,
-    )
-    .await?;
-    let link = Arc::new(link);
-    bootstrap.relays.attach(&name, Arc::downgrade(&link));
-    let mut control = link.take_control().expect("приёмник служебных сообщений забираем один раз");
+    let mut result = RelayLink { links: Vec::new(), _tasks: Vec::new() };
+    for (label, discovery) in discoveries {
+        let (link, incoming) = MultiLink::start_discovery(&label, discovery, server_id, relay_id, channel_options(options)).await?;
+        let link = Arc::new(link);
+        let set = bootstrap.relays.attach(&name, Arc::downgrade(&link));
+        result._tasks.push(listen_relay(bootstrap.clone(), name.clone(), set, &link, incoming));
+        result.links.push(link);
+    }
     log::info!("VPS-сервер: ждём релей {name}");
-    let task = tokio::spawn({
-        let (bootstrap, link) = (bootstrap.clone(), Arc::downgrade(&link));
+    Ok(result)
+}
+
+/// Задача одного набора каналов: живость и сообщения релея.
+fn listen_relay(
+    bootstrap: Bootstrap,
+    name: String,
+    set: usize,
+    link: &Arc<MultiLink>,
+    incoming: tokio::sync::mpsc::Receiver<crate::multilink::Incoming>,
+) -> AbortOnDrop {
+    let mut control = link.take_control().expect("приёмник служебных сообщений забираем один раз");
+    let link = Arc::downgrade(link);
+    AbortOnDrop(tokio::spawn({
         async move {
-            let _incoming = _incoming;
+            let _incoming = incoming;
             // Живость: счётчик полученных пакетов по всем дырам релея (keep-alive, служебные).
             let (mut received, mut heard) = (0u64, Instant::now() - SILENCE);
             let mut check = tokio::time::interval(LIVENESS_CHECK);
@@ -341,7 +353,7 @@ async fn attach(
                         if now != received {
                             (received, heard) = (now, Instant::now());
                         }
-                        bootstrap.relays.set_alive(&name, relay.live_count() > 0 && heard.elapsed() <= SILENCE);
+                        bootstrap.relays.set_alive(&name, set, relay.live_count() > 0 && heard.elapsed() <= SILENCE);
                         continue;
                     }
                 };
@@ -370,8 +382,7 @@ async fn attach(
                 }
             }
         }
-    });
-    Ok(RelayLink { link, _task: AbortOnDrop(task) })
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -390,10 +401,10 @@ pub struct RelayConfig {
     /// Порт знакомства релея для клиентов и порты сессий.
     pub bootstrap_port: u16,
     pub ports: RangeInclusive<u16>,
-    /// Настройки дыр релея к серверу.
+    /// Настройки каналов с сервером.
     pub options: MultiLinkOptions,
-    /// `Some` — сервер приходит к релею сам (`dial`); `None` — релей идёт на порт знакомства
-    /// сервера. С `Some` из `server` нужен только IP, а `public_ip` обязателен.
+    /// `Some` — релей, кроме того что сам идёт к серверу, ждёт и сервер у себя; тогда `public_ip`
+    /// обязателен.
     pub listen: Option<ListenConfig>,
 }
 
@@ -408,7 +419,8 @@ pub struct ListenConfig {
 
 /// Работающий релей: дроп останавливает его.
 pub struct Relay {
-    pub link: Arc<MultiLink>,
+    /// Наборы каналов с сервером: к нему и (с `listen`) от него.
+    pub links: Vec<Arc<MultiLink>>,
     _task: AbortOnDrop,
 }
 
@@ -421,17 +433,21 @@ pub async fn start(config: RelayConfig) -> Result<Relay> {
             .with_context(|| format!("не удалось занять порт знакомства {}", config.bootstrap_port))?,
     );
     let pool = PortPool::new(config.ports.clone());
-    let discovery = match &config.listen {
-        None => Discovery::VpsClient { server: config.server },
-        Some(listen) => Discovery::VpsServer {
-            public_ip: config.public_ip.context("релею, ждущему сервер, нужен его белый IP")?,
-            bootstrap: Bootstrap::bind_range(listen.knock_ports.clone(), listen.slot_ports.clone()).await?,
-        },
-    };
-    let (link, incoming) =
-        MultiLink::start_discovery("сервер", discovery, config.my_id, config.server_id, config.options).await?;
-    let link = Arc::new(link);
-    let control = link.take_control().expect("приёмник служебных сообщений забираем один раз");
+    let mut discoveries = vec![("сервер", Discovery::VpsClient { server: config.server })];
+    if let Some(listen) = &config.listen {
+        let public_ip = config.public_ip.context("релею, ждущему сервер, нужен его белый IP")?;
+        let bootstrap = Bootstrap::bind_range(listen.knock_ports.clone(), listen.slot_ports.clone()).await?;
+        discoveries.push(("от сервера", Discovery::VpsServer { public_ip, bootstrap }));
+    }
+    let (control_tx, control) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
+    let (mut links, mut forwards) = (Vec::new(), Vec::new());
+    for (label, discovery) in discoveries {
+        let (link, incoming) =
+            MultiLink::start_discovery(label, discovery, config.my_id, config.server_id, channel_options(config.options)).await?;
+        let from = link.take_control().expect("приёмник служебных сообщений забираем один раз");
+        forwards.push(AbortOnDrop(tokio::spawn(forward_control(from, incoming, control_tx.clone()))));
+        links.push(Arc::new(link));
+    }
     log::info!(
         "vps-relay: сервер {}, порт знакомства {} ({}), сессии {}-{}",
         config.server,
@@ -440,27 +456,44 @@ pub async fn start(config: RelayConfig) -> Result<Relay> {
         config.ports.start(),
         config.ports.end()
     );
-    let task = tokio::spawn(serve(config, boot, pool, Arc::downgrade(&link), control, incoming));
-    Ok(Relay { link, _task: AbortOnDrop(task) })
+    let weak = links.iter().map(Arc::downgrade).collect();
+    let task = tokio::spawn(serve(config, boot, pool, weak, control, forwards));
+    Ok(Relay { links, _task: AbortOnDrop(task) })
+}
+
+/// Сводит служебные сообщения набора каналов в общую очередь; приёмник данных держим открытым.
+async fn forward_control(
+    mut from: tokio::sync::mpsc::Receiver<Control>,
+    _incoming: tokio::sync::mpsc::Receiver<crate::multilink::Incoming>,
+    to: tokio::sync::mpsc::Sender<Control>,
+) {
+    while let Some(message) = from.recv().await {
+        if to.send(message).await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn serve(
     config: RelayConfig,
     boot: Arc<UdpSocket>,
     pool: Arc<PortPool>,
-    link: Weak<MultiLink>,
+    links: Vec<Weak<MultiLink>>,
     mut control: tokio::sync::mpsc::Receiver<Control>,
-    _incoming: tokio::sync::mpsc::Receiver<crate::multilink::Incoming>,
+    _forwards: Vec<AbortOnDrop>,
 ) {
     let hello = RelayHello {
         public_ip: config.public_ip.map(|ip| ip.to_string()).unwrap_or_default(),
         bootstrap_port: u32::from(config.bootstrap_port),
     };
     let mut keepalive = tokio::time::interval(KEEPALIVE);
-    let (mut sent, mut hello_at): (u64, Option<Instant>) = (0, None);
+    // По каждому набору: сколько пакетов было ушло к прошлому тику и когда ушёл `RelayHello`.
+    let mut sent: Vec<(u64, Option<Instant>)> = vec![(0, None); links.len()];
     let mut buf = [0u8; BUF];
     loop {
-        let Some(server) = link.upgrade() else { return };
+        let servers: Vec<Arc<MultiLink>> = links.iter().filter_map(Weak::upgrade).collect();
+        // Говорим с сервером по набору, где больше живых каналов.
+        let Some(server) = servers.iter().max_by_key(|l| l.live_count()) else { return };
         tokio::select! {
             received = boot.recv_from(&mut buf) => {
                 let Ok((n, from)) = received else { continue };
@@ -493,15 +526,18 @@ async fn serve(
                 None => return,
             },
             _ = keepalive.tick() => {
-                // Keep-alive не нужен, если за период и так что-то ушло серверу; порт знакомства
-                // напоминаем всё равно — при подключении и раз в `HELLO_EVERY`.
-                let idle = server.packet_totals().0 == sent;
-                if (idle || hello_at.is_none_or(|t| t.elapsed() >= HELLO_EVERY))
-                    && server.send_control(Control::RelayHello(hello.clone())).await.is_ok()
-                {
-                    hello_at = Some(Instant::now());
+                // Каждому набору свой keep-alive: сервер судит о живости по пакетам. Не нужен, если
+                // за период и так что-то ушло; порт знакомства напоминаем всё равно — при
+                // подключении и раз в `HELLO_EVERY`.
+                for (server, (sent, hello_at)) in servers.iter().zip(sent.iter_mut()) {
+                    let idle = server.packet_totals().0 == *sent;
+                    if (idle || hello_at.is_none_or(|t| t.elapsed() >= HELLO_EVERY))
+                        && server.send_control(Control::RelayHello(hello.clone())).await.is_ok()
+                    {
+                        *hello_at = Some(Instant::now());
+                    }
+                    *sent = server.packet_totals().0;
                 }
-                sent = server.packet_totals().0;
             }
         }
     }

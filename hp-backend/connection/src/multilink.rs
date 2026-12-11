@@ -625,6 +625,9 @@ pub struct MultiLinkOptions {
     /// Номер интерфейса, к которому привязать сокеты слотов (Linux: без него сокет с адресом
     /// физического адаптера всё равно ушёл бы по маршруту по умолчанию — в VPN); см. `bind`.
     pub bind_ifindex: Option<u32>,
+    /// VPS-клиент: каждая дыра знакомится со своего нового порта, а не с одного общего. Нужно
+    /// каналам «сервер — релей»: фильтр на пути может навсегда запомнить пару портов.
+    pub fresh_knock_port: bool,
     /// Динамический набор дыр (VPS-режим): сколько держать и как менять (`holes::plan`). P2P
     /// работает на фиксированных слотах `0..TARGET_LINKS` и это поле игнорирует.
     pub pool: PoolPolicy,
@@ -647,6 +650,7 @@ impl Default for MultiLinkOptions {
             reorder_clients: true,
             bind_ip: None,
             bind_ifindex: None,
+            fresh_knock_port: false,
             pool: PoolPolicy::default(),
             hole_age: DEFAULT_HOLE_AGE,
         }

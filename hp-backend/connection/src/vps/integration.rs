@@ -300,7 +300,7 @@ async fn relay_comes_to_the_server_and_carries_new_client_holes() {
     let bootstrap = Bootstrap::bind(bootstrap_port, slots.clone()).await.unwrap().with_relay_share(100);
     let localhost = "127.0.0.1".parse().unwrap();
     let relay_options = quick_options(2, 3, LONG_AGE);
-    let _accepted = relay::accept(&bootstrap, localhost, server_id, relay_id, relay_options).await.unwrap();
+    let _accepted = relay::connect(&bootstrap, localhost, server_id, relay_id, None, relay_options).await.unwrap();
     let _relay = relay::start(relay::RelayConfig {
         server: SocketAddr::from(([127, 0, 0, 1], bootstrap_port)),
         my_id: relay_id,
@@ -356,38 +356,54 @@ async fn relay_comes_to_the_server_and_carries_new_client_holes() {
     wait_until("клиент узнал, что релея больше нет", 20, || client.relay().borrow().is_none()).await;
 }
 
-/// Сервер сам приходит к релею на любой из 100 портов знакомства: набирается от 50 до 100 каналов
-/// «сервер — релей», и через такой релей клиент гоняет данные в обе стороны.
-#[tokio::test(flavor = "multi_thread")]
-async fn server_dials_the_relay_on_any_of_100_ports_and_gathers_50_to_100_channels() {
+/// Какое направление «сервер — релей» не проходит.
+#[derive(Clone, Copy, PartialEq)]
+enum Blocked {
+    Nothing,
+    /// Релей не достучится до сервера: работают каналы, начатые сервером.
+    ToServer,
+    /// Сервер не достучится до релея: работают каналы, начатые релеем.
+    ToRelay,
+}
+
+/// Обе стороны ходят друг к другу; при любом закрытом направлении клиент гоняет данные через релей.
+/// Закрытое направление изображаем портом знакомства, на котором никого нет.
+async fn relay_works_both_ways(blocked: Blocked, knock_ports: std::ops::RangeInclusive<u16>, base: u16) {
     use super::relay;
     let (server_id, client_id, relay_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let free_port = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (bootstrap_port, relay_bootstrap) = (free_port(), free_port());
-    let (knock_ports, relay_slots, sessions, slots) = (43000..=43099u16, 43100..=43399u16, 43400..=43459u16, 43500..=43559u16);
-    let bootstrap = Bootstrap::bind(bootstrap_port, slots.clone()).await.unwrap().with_relay_share(100);
-    let localhost = "127.0.0.1".parse().unwrap();
+    let (bootstrap_port, relay_bootstrap, nobody) = (free_port(), free_port(), free_port());
+    let (relay_slots, sessions, slots) = (base..=base + 59, base + 100..=base + 159, base + 200..=base + 259);
+    let bootstrap = Bootstrap::bind(bootstrap_port, slots).await.unwrap().with_relay_share(100);
+    let localhost: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let options = quick_options(2, 3, LONG_AGE);
 
     let relay_side = relay::start(relay::RelayConfig {
-        server: SocketAddr::from(([127, 0, 0, 1], bootstrap_port)),
+        server: SocketAddr::new(localhost, if blocked == Blocked::ToServer { nobody } else { bootstrap_port }),
         my_id: relay_id,
         server_id,
         public_ip: Some(localhost),
         bootstrap_port: relay_bootstrap,
         ports: sessions.clone(),
-        options: relay::link_options(),
-        listen: Some(relay::ListenConfig { knock_ports: knock_ports.clone(), slot_ports: relay_slots.clone() }),
+        options,
+        listen: Some(relay::ListenConfig { knock_ports: knock_ports.clone(), slot_ports: relay_slots }),
     })
     .await
     .unwrap();
-    let server_side = relay::dial(&bootstrap, localhost, knock_ports, server_id, relay_id, relay::link_options()).await.unwrap();
+    let target = if blocked == Blocked::ToRelay { nobody..=nobody } else { knock_ports };
+    let server_side = relay::connect(&bootstrap, localhost, server_id, relay_id, Some((localhost, target)), options).await.unwrap();
 
-    let enough = |link: &MultiLink| (relay::LINK_MIN..=relay::LINK_MAX).contains(&link.status().in_work());
-    wait_until("не меньше 50 каналов сервер — релей", 60, || enough(&server_side.link) && enough(&relay_side.link)).await;
-    for (_, addr) in server_side.link.live_links() {
-        let port = addr.unwrap().port();
-        assert!(relay_slots.contains(&port), "канал сервера идёт на порт каналов релея: {port}");
-    }
+    // Наборы на обеих сторонах: [0] — начатые релеем, [1] — начатые сервером (у релея наоборот:
+    // [0] — его собственные, [1] — принятые).
+    let open: &[usize] = match blocked {
+        Blocked::Nothing => &[0, 1],
+        Blocked::ToServer => &[1],
+        Blocked::ToRelay => &[0],
+    };
+    wait_until("каналы сервер — релей по открытым направлениям", 30, || {
+        open.iter().all(|&i| server_side.links[i].status().in_work() >= 2 && relay_side.links[i].status().in_work() >= 2)
+    })
+    .await;
 
     let age = (Duration::from_secs(3), Duration::from_secs(4));
     let ((server, mut server_rx), (client, mut client_rx)) =
@@ -400,5 +416,19 @@ async fn server_dials_the_relay_on_any_of_100_ports_and_gathers_50_to_100_channe
     server.send_data(b"pong").await.unwrap();
     let got = tokio::time::timeout(Duration::from_secs(2), client_rx.recv()).await.unwrap().unwrap();
     assert_eq!(got.payload, b"pong");
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn server_and_relay_dial_each_other() {
+    relay_works_both_ways(Blocked::Nothing, 21000..=21019, 21100).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_works_when_it_cannot_reach_the_server() {
+    relay_works_both_ways(Blocked::ToServer, 21500..=21519, 21600).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_works_when_the_server_cannot_reach_it() {
+    relay_works_both_ways(Blocked::ToRelay, 22000..=22019, 22100).await;
 }

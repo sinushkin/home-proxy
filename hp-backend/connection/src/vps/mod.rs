@@ -785,6 +785,8 @@ pub(crate) struct ClientConfig {
     pub hole_age: (Duration, Duration),
     /// Релей, разрешённый сервером (`RelayOffer`).
     pub relay: watch::Receiver<Option<crate::multilink::RelayGrant>>,
+    /// Знакомство каждой дыры — со своего нового порта.
+    pub fresh_knock_port: bool,
 }
 
 /// Сокет знакомства клиента: запросы серверу и разбор ответов по дырам.
@@ -794,6 +796,13 @@ struct ClientBootstrap {
     knock_ports: RangeInclusive<u16>,
     send: SendKeys,
     name: String,
+    pair: Pair,
+    recv: Mutex<RecvKeys>,
+    offers: Offers,
+    /// Свой сокет знакомства на каждую дыру (каналы «сервер — релей») вместо общего.
+    fresh_knock_port: bool,
+    bind_ip: IpAddr,
+    bind_ifindex: Option<u32>,
 }
 
 impl ClientBootstrap {
@@ -802,29 +811,40 @@ impl ClientBootstrap {
     fn ask(self: &Arc<Self>, record: Rendezvous, relay: Option<SocketAddr>) -> AbortOnDrop {
         let this = self.clone();
         AbortOnDrop(tokio::spawn(async move {
+            let own = match this.fresh_knock_port {
+                true => match crate::bind::udp(this.bind_ip, 0, this.bind_ifindex).await {
+                    Ok(socket) => Some(socket),
+                    Err(e) => {
+                        log::warn!("сокет знакомства: {e}");
+                        return;
+                    }
+                },
+                false => None,
+            };
             let mut ticker = tokio::time::interval(ASK_INTERVAL);
+            let mut buf = [0u8; 1500];
             loop {
-                ticker.tick().await;
+                // На свой сокет ответ ждём здесь же; общий читает `receive_offers`.
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    Ok((n, _)) = async { own.as_ref().expect("проверено").recv_from(&mut buf).await }, if own.is_some() => {
+                        this.accept_offer(&buf[..n]);
+                        continue;
+                    }
+                }
                 // Каждый раз заново: у каждого пакета свой счётчик в подписи.
                 let mut packet = this.name.clone().into_bytes();
                 packet.extend_from_slice(&codec::encode(&wrap(record.clone()), &this.send));
                 let to = relay.unwrap_or_else(|| SocketAddr::new(this.server, random_port(&this.knock_ports)));
-                let _ = this.socket.send_to(&packet, to).await;
+                let _ = own.as_ref().unwrap_or(&this.socket).send_to(&packet, to).await;
             }
         }))
     }
-}
 
-/// Ответы сервера по номерам дыр: последний ответ дыры — в её `watch`.
-type Offers = Arc<Mutex<HashMap<SlotId, watch::Sender<Option<PeerSession>>>>>;
-
-/// Принимает ответы сервера и раскладывает их по дырам (ответ на уже закрытую дыру отбрасывается).
-async fn receive_offers(boot: Arc<ClientBootstrap>, mut recv: RecvKeys, pair: Pair, offers: Offers) {
-    let mut buf = [0u8; 1500];
-    loop {
-        let Ok((n, _)) = boot.socket.recv_from(&mut buf).await else { continue };
-        let Some(offer) = unwrap(&buf[..n], &mut recv, &pair) else { continue };
-        let Some(tx) = offers.lock().unwrap().get(&offer.slot).cloned() else { continue };
+    /// Раскладывает ответ сервера по дырам (ответ на уже закрытую дыру отбрасывается).
+    fn accept_offer(&self, packet: &[u8]) {
+        let Some(offer) = unwrap(packet, &mut self.recv.lock().unwrap(), &self.pair) else { return };
+        let Some(tx) = self.offers.lock().unwrap().get(&offer.slot).cloned() else { return };
         tx.send_if_modified(|current| {
             let changed = current.as_ref() != Some(&offer);
             if changed {
@@ -836,6 +856,18 @@ async fn receive_offers(boot: Arc<ClientBootstrap>, mut recv: RecvKeys, pair: Pa
     }
 }
 
+/// Ответы сервера по номерам дыр: последний ответ дыры — в её `watch`.
+type Offers = Arc<Mutex<HashMap<SlotId, watch::Sender<Option<PeerSession>>>>>;
+
+/// Принимает ответы сервера на общий сокет знакомства.
+async fn receive_offers(boot: Arc<ClientBootstrap>) {
+    let mut buf = [0u8; 1500];
+    loop {
+        let Ok((n, _)) = boot.socket.recv_from(&mut buf).await else { continue };
+        boot.accept_offer(&buf[..n]);
+    }
+}
+
 /// Сокет знакомства и менеджер набора дыр клиента.
 pub(crate) async fn start_client(label: &crate::label::Label, config: ClientConfig, factory: HoleFactory) -> Result<Vec<AbortOnDrop>> {
     let socket = crate::bind::udp(config.bind_ip, 0, config.bind_ifindex).await.context("сокет знакомства")?;
@@ -843,9 +875,20 @@ pub(crate) async fn start_client(label: &crate::label::Label, config: ClientConf
     let name = peer_name(&config.pair.my_peer_id);
     let (server, knock_ports) = (config.server, config.knock_ports);
     log::info!("{label}VPS-клиент: сервер {server}, порты знакомства {}-{}", knock_ports.start(), knock_ports.end());
-    let boot = Arc::new(ClientBootstrap { socket, server, knock_ports, send, name });
-
     let offers = Offers::default();
+    let boot = Arc::new(ClientBootstrap {
+        socket,
+        server,
+        knock_ports,
+        send,
+        name,
+        pair: config.pair.clone(),
+        recv: Mutex::new(recv),
+        offers: offers.clone(),
+        fresh_knock_port: config.fresh_knock_port,
+        bind_ip: config.bind_ip,
+        bind_ifindex: config.bind_ifindex,
+    });
     let (ended_tx, ended_rx) = mpsc::unbounded_channel();
     let manager = Manager {
         boot: boot.clone(),
@@ -871,7 +914,7 @@ pub(crate) async fn start_client(label: &crate::label::Label, config: ClientConf
         started_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64).max(1),
     };
     Ok(vec![
-        AbortOnDrop(tokio::spawn(receive_offers(boot, recv, config.pair, offers))),
+        AbortOnDrop(tokio::spawn(receive_offers(boot))),
         AbortOnDrop(tokio::spawn(manager.run(ended_rx))),
     ])
 }

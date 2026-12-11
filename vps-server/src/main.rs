@@ -16,7 +16,7 @@
 //!   CLIENTS_FILE — файл клиентов (clients.txt);
 //!   RELAYS_FILE — файл релеев `vps-relay` (relays.txt; нет файла — без релеев): GUID релея на
 //!   строку. Релей приходит к серверу сам (как клиент), а если после GUID указано `ip:от-до` —
-//!   сервер сам приходит к нему на случайные порты из диапазона (50–100 каналов). Раз в минуту сервер
+//!   сервер одновременно так же приходит к нему на случайные порты из диапазона. Раз в минуту сервер
 //!   сообщает клиентам
 //!   подключённые релеи, и часть новых дыр клиенты ведут через них (`connection::vps::relay`).
 //!   Читается при запуске; имя релея (первая группа GUID) не должно совпадать с именем клиента;
@@ -179,12 +179,7 @@ async fn run(settings: Settings) -> Result<()> {
     // Релеи приходят сами; держим их подключения всё время работы.
     let mut relays = Vec::new();
     for (relay_id, target) in relay_list(&settings) {
-        relays.push(match target {
-            None => vps::relay::accept(&bootstrap, public_ip, server_id, relay_id, MultiLinkOptions::default()).await?,
-            Some((ip, knock_ports)) => {
-                vps::relay::dial(&bootstrap, ip, knock_ports, server_id, relay_id, vps::relay::link_options()).await?
-            }
-        });
+        relays.push(vps::relay::connect(&bootstrap, public_ip, server_id, relay_id, target, MultiLinkOptions::default()).await?);
     }
     if !relays.is_empty() {
         log::info!("vps-server: релеев {}, доля новых дыр клиентов через них {share}%", relays.len());
@@ -201,7 +196,7 @@ async fn run(settings: Settings) -> Result<()> {
     result
 }
 
-/// Порты знакомства релея, к которому сервер приходит сам: `ip:от-до`.
+/// Порты знакомства релея, к которому сервер тоже приходит сам: `ip:от-до`.
 type RelayTarget = (IpAddr, RangeInclusive<u16>);
 
 fn parse_target(value: &str) -> Option<RelayTarget> {
