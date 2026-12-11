@@ -309,6 +309,7 @@ async fn relay_comes_to_the_server_and_carries_new_client_holes() {
         bootstrap_port: relay_bootstrap,
         ports: sessions.clone(),
         options: relay_options,
+        listen: None,
     })
     .await
     .unwrap();
@@ -353,4 +354,51 @@ async fn relay_comes_to_the_server_and_carries_new_client_holes() {
     // Релей пропал: через ~10 с тишины сервер убирает его и сразу сообщает клиенту пустой список.
     drop(_relay);
     wait_until("клиент узнал, что релея больше нет", 20, || client.relay().borrow().is_none()).await;
+}
+
+/// Сервер сам приходит к релею на любой из 100 портов знакомства: набирается от 50 до 100 каналов
+/// «сервер — релей», и через такой релей клиент гоняет данные в обе стороны.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_dials_the_relay_on_any_of_100_ports_and_gathers_50_to_100_channels() {
+    use super::relay;
+    let (server_id, client_id, relay_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let free_port = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (bootstrap_port, relay_bootstrap) = (free_port(), free_port());
+    let (knock_ports, relay_slots, sessions, slots) = (43000..=43099u16, 43100..=43399u16, 43400..=43459u16, 43500..=43559u16);
+    let bootstrap = Bootstrap::bind(bootstrap_port, slots.clone()).await.unwrap().with_relay_share(100);
+    let localhost = "127.0.0.1".parse().unwrap();
+
+    let relay_side = relay::start(relay::RelayConfig {
+        server: SocketAddr::from(([127, 0, 0, 1], bootstrap_port)),
+        my_id: relay_id,
+        server_id,
+        public_ip: Some(localhost),
+        bootstrap_port: relay_bootstrap,
+        ports: sessions.clone(),
+        options: relay::link_options(),
+        listen: Some(relay::ListenConfig { knock_ports: knock_ports.clone(), slot_ports: relay_slots.clone() }),
+    })
+    .await
+    .unwrap();
+    let server_side = relay::dial(&bootstrap, localhost, knock_ports, server_id, relay_id, relay::link_options()).await.unwrap();
+
+    let enough = |link: &MultiLink| (relay::LINK_MIN..=relay::LINK_MAX).contains(&link.status().in_work());
+    wait_until("не меньше 50 каналов сервер — релей", 60, || enough(&server_side.link) && enough(&relay_side.link)).await;
+    for (_, addr) in server_side.link.live_links() {
+        let port = addr.unwrap().port();
+        assert!(relay_slots.contains(&port), "канал сервера идёт на порт каналов релея: {port}");
+    }
+
+    let age = (Duration::from_secs(3), Duration::from_secs(4));
+    let ((server, mut server_rx), (client, mut client_rx)) =
+        start_pair(&bootstrap, bootstrap_port, server_id, client_id, quick_options(2, 4, age)).await;
+    let via_relay = |link: &MultiLink| link.live_links().iter().filter(|(_, a)| a.is_some_and(|a| sessions.contains(&a.port()))).count();
+    wait_until("каналы клиента через релей", 60, || via_relay(&client) >= 2).await;
+    client.send_data(b"ping").await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), server_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(got.payload, b"ping");
+    server.send_data(b"pong").await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), client_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(got.payload, b"pong");
+
 }

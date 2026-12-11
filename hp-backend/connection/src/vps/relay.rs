@@ -30,6 +30,7 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use super::{lease_and_bind, Bootstrap, NAME_LEN};
+use crate::holes::PoolPolicy;
 use crate::auth::peer_name;
 use crate::discovery::Discovery;
 use crate::multilink::{AbortOnDrop, Control, LinkRegistry, LinkStatus, MultiLink, MultiLinkOptions};
@@ -101,7 +102,7 @@ struct Inner {
     relays: HashMap<String, Entry>,
     next_token: u32,
     /// Поручения сессий, ждущие `RelayReady`: token → порт релея.
-    pending: HashMap<u32, oneshot::Sender<u16>>,
+    pending: HashMap<u32, oneshot::Sender<(u16, u16)>>,
 }
 
 struct Entry {
@@ -182,8 +183,9 @@ impl Relays {
         }
     }
 
-    /// Поручить релею `name` сессию на порт дыры сервера `server_port`; адрес сессии для клиента.
-    pub(crate) async fn open(&self, name: &str, server_port: u16) -> Option<SocketAddr> {
+    /// Поручить релею `name` сессию на порт дыры сервера `server_port`: адрес сессии для клиента и
+    /// адрес, с которого релей пойдёт к нам (если сообщил).
+    pub(crate) async fn open(&self, name: &str, server_port: u16) -> Option<(SocketAddr, Option<SocketAddr>)> {
         let (link, public, token, rx) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner.relays.get(name)?;
@@ -200,12 +202,13 @@ impl Relays {
             Err(_) => None,
         };
         self.inner.lock().unwrap().pending.remove(&token);
-        Some(SocketAddr::new(public.ip(), port?))
+        let (front, back) = port?;
+        Some((SocketAddr::new(public.ip(), front), (back != 0).then(|| SocketAddr::new(public.ip(), back))))
     }
 
-    fn ready(&self, token: u32, port: u16) {
+    fn ready(&self, token: u32, port: u16, back: u16) {
         if let Some(tx) = self.inner.lock().unwrap().pending.remove(&token) {
-            let _ = tx.send(port);
+            let _ = tx.send((port, back));
         }
     }
 
@@ -254,6 +257,16 @@ pub(crate) async fn announce(relays: Arc<Relays>, registry: Arc<Mutex<LinkRegist
     }
 }
 
+/// Каналов между сервером и релеем, когда сервер приходит к релею сам: не меньше и не больше.
+pub const LINK_MIN: usize = 50;
+pub const LINK_MAX: usize = 100;
+
+/// Настройки набора «сервер — релей» (одни и те же на обеих сторонах).
+pub fn link_options() -> MultiLinkOptions {
+    let defaults = MultiLinkOptions::default();
+    MultiLinkOptions { pool: PoolPolicy { min_active: LINK_MIN, max_total: LINK_MAX, ..defaults.pool }, ..defaults }
+}
+
 /// Подключение релея к серверу (сторона сервера): его дыры и разбор его сообщений.
 pub struct RelayLink {
     pub link: Arc<MultiLink>,
@@ -269,12 +282,37 @@ pub async fn accept(
     relay_id: Uuid,
     options: MultiLinkOptions,
 ) -> Result<RelayLink> {
+    let discovery = Discovery::VpsServer { public_ip, bootstrap: bootstrap.clone() };
+    attach(bootstrap, discovery, server_id, relay_id, options).await
+}
+
+/// То же, но сервер сам приходит к релею с белым IP `ip` на случайные порты из `knock_ports`: все
+/// каналы начинает сервер.
+pub async fn dial(
+    bootstrap: &Bootstrap,
+    ip: IpAddr,
+    knock_ports: RangeInclusive<u16>,
+    server_id: Uuid,
+    relay_id: Uuid,
+    options: MultiLinkOptions,
+) -> Result<RelayLink> {
+    anyhow::ensure!(!knock_ports.is_empty(), "пустой диапазон портов знакомства релея");
+    attach(bootstrap, Discovery::VpsDial { ip, knock_ports }, server_id, relay_id, options).await
+}
+
+async fn attach(
+    bootstrap: &Bootstrap,
+    discovery: Discovery,
+    server_id: Uuid,
+    relay_id: Uuid,
+    options: MultiLinkOptions,
+) -> Result<RelayLink> {
     let name = peer_name(&relay_id);
     // До старта: дырам релея сервер не шлёт разрешение релеев.
     bootstrap.relays.expect(&name);
     let (link, _incoming) = MultiLink::start_discovery(
         &format!("релей {name}"),
-        Discovery::VpsServer { public_ip, bootstrap: bootstrap.clone() },
+        discovery,
         server_id,
         relay_id,
         options,
@@ -325,7 +363,7 @@ pub async fn accept(
                     }
                     Control::RelayReady(ready) => {
                         if let Ok(port) = u16::try_from(ready.port) {
-                            bootstrap.relays.ready(ready.token, port);
+                            bootstrap.relays.ready(ready.token, port, u16::try_from(ready.server_side_port).unwrap_or(0));
                         }
                     }
                     _ => {}
@@ -354,6 +392,18 @@ pub struct RelayConfig {
     pub ports: RangeInclusive<u16>,
     /// Настройки дыр релея к серверу.
     pub options: MultiLinkOptions,
+    /// `Some` — сервер приходит к релею сам (`dial`); `None` — релей идёт на порт знакомства
+    /// сервера. С `Some` из `server` нужен только IP, а `public_ip` обязателен.
+    pub listen: Option<ListenConfig>,
+}
+
+/// Где релей ждёт сервер.
+#[derive(Clone, Debug)]
+pub struct ListenConfig {
+    /// Порты знакомства: сервер стучится на случайный из них.
+    pub knock_ports: RangeInclusive<u16>,
+    /// Порты каналов; нужно не меньше `2 × max_total`.
+    pub slot_ports: RangeInclusive<u16>,
 }
 
 /// Работающий релей: дроп останавливает его.
@@ -371,9 +421,15 @@ pub async fn start(config: RelayConfig) -> Result<Relay> {
             .with_context(|| format!("не удалось занять порт знакомства {}", config.bootstrap_port))?,
     );
     let pool = PortPool::new(config.ports.clone());
+    let discovery = match &config.listen {
+        None => Discovery::VpsClient { server: config.server },
+        Some(listen) => Discovery::VpsServer {
+            public_ip: config.public_ip.context("релею, ждущему сервер, нужен его белый IP")?,
+            bootstrap: Bootstrap::bind_range(listen.knock_ports.clone(), listen.slot_ports.clone()).await?,
+        },
+    };
     let (link, incoming) =
-        MultiLink::start_discovery("сервер", Discovery::VpsClient { server: config.server }, config.my_id, config.server_id, config.options)
-            .await?;
+        MultiLink::start_discovery("сервер", discovery, config.my_id, config.server_id, config.options).await?;
     let link = Arc::new(link);
     let control = link.take_control().expect("приёмник служебных сообщений забираем один раз");
     log::info!(
@@ -425,9 +481,9 @@ async fn serve(
                 Some(Control::RelayOpen(open)) => {
                     let Ok(server_port) = u16::try_from(open.server_port) else { continue };
                     match open_session(&pool, SocketAddr::new(config.server.ip(), server_port)).await {
-                        Ok(port) => {
+                        Ok((port, back)) => {
                             log::info!("сессия {}: порт {port} ↔ сервер:{server_port}", open.token);
-                            let ready = RelayReady { token: open.token, port: u32::from(port) };
+                            let ready = RelayReady { token: open.token, port: u32::from(port), server_side_port: u32::from(back) };
                             let _ = server.send_control(Control::RelayReady(ready)).await;
                         }
                         Err(e) => log::warn!("сессия {}: {e:#}", open.token),
@@ -451,14 +507,16 @@ async fn serve(
     }
 }
 
-/// Сессия: порт для клиента из банка и сокет к порту дыры сервера; пакеты — как есть.
-async fn open_session(pool: &Arc<PortPool>, server: SocketAddr) -> Result<u16> {
+/// Сессия: порт для клиента из банка и сокет к порту дыры сервера; пакеты — как есть. Возвращает
+/// порт для клиента и порт, с которого пойдём к серверу.
+async fn open_session(pool: &Arc<PortPool>, server: SocketAddr) -> Result<(u16, u16)> {
     let (lease, front) = lease_and_bind(pool).await?;
     let back = UdpSocket::bind(("0.0.0.0", 0)).await.context("сокет к серверу")?;
     back.connect(server).await.context("connect к серверу")?;
     let port = lease.port();
+    let back_port = back.local_addr().context("порт сокета к серверу")?.port();
     tokio::spawn(forward(front, back, lease));
-    Ok(port)
+    Ok((port, back_port))
 }
 
 async fn forward(front: UdpSocket, back: UdpSocket, _lease: PortLease) {

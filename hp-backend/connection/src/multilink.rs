@@ -1032,6 +1032,9 @@ async fn keepalive_loop(registry: Arc<Mutex<LinkRegistry>>) {
 
 /// Раз в `STATS_INTERVAL` шлём пиру статистику по всем живым дырам — по каждой
 /// живой дыре (избыточно, зато дойдёт даже если часть деградировала).
+/// Строк статистики в одном пакете: строка — не больше ~28 байт, всё вместе меньше MTU дыры.
+const STATS_PER_PACKET: usize = 40;
+
 async fn stats_loop(registry: Arc<Mutex<LinkRegistry>>) {
     let mut ticker = tokio::time::interval(STATS_INTERVAL);
     loop {
@@ -1048,7 +1051,10 @@ async fn stats_loop(registry: Arc<Mutex<LinkRegistry>>) {
             })
             .collect();
         for link in &links {
-            link.sender.send_stats(table.clone()).await;
+            // Частями: таблица на сотню дыр не помещается в пакет, а разбирается она построчно.
+            for part in table.chunks(STATS_PER_PACKET) {
+                link.sender.send_stats(part.to_vec()).await;
+            }
         }
         log::debug!("отправлена статистика по {} дырам", table.len());
     }
@@ -1892,5 +1898,22 @@ mod tests {
         assert_eq!(limited(vec![5, 1, 9, 3], 2), vec![1, 3]);
         assert_eq!(limited(vec![4], 3), vec![4]);
         assert_eq!(limited(vec![], 1), Vec::<SlotId>::new());
+    }
+}
+
+#[cfg(test)]
+mod stats_packet_tests {
+    use prost::Message;
+
+    use super::*;
+    use crate::proto::{lite, peer_message, Lite, PeerMessage, Stats};
+
+    /// Часть таблицы статистики с самыми большими числами помещается в пакет дыры вместе с подписью.
+    #[test]
+    fn a_full_stats_part_fits_into_one_packet() {
+        let links = vec![LinkStat { slot: u32::MAX, sent: u64::MAX, received: u64::MAX }; STATS_PER_PACKET];
+        let lite = Lite { slot: u32::MAX, payload: Some(lite::Payload::Stats(Stats { links })), pid: Some(u32::MAX) };
+        let message = PeerMessage { body: Some(peer_message::Body::Lite(lite)) };
+        assert!(message.encoded_len() + crate::auth::AUTH_LEN <= 1500, "{} байт", message.encoded_len());
     }
 }

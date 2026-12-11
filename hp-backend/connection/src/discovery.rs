@@ -32,6 +32,10 @@ pub enum Discovery {
     /// Клиент VPS-сервера: знает `ip:порт знакомства`, ни STUN, ни MQTT не нужен.
     #[cfg(feature = "vps")]
     VpsClient { server: SocketAddr },
+    /// То же, но у сервера много портов знакомства: каждый запрос — на случайный из них. Так
+    /// `vps-server` сам приходит к релею.
+    #[cfg(feature = "vps")]
+    VpsDial { ip: IpAddr, knock_ports: std::ops::RangeInclusive<u16> },
 }
 
 impl MultiLink {
@@ -93,9 +97,17 @@ async fn start_mode_of(discovery: Discovery, ctx: ModeContext) -> Result<ModeSta
             Ok(ModeStarted { tasks, hole_records: None, registration: None })
         }
         #[cfg(feature = "vps")]
-        Discovery::VpsClient { server } => {
+        Discovery::VpsClient { server } => start_vps_client(server.ip(), server.port()..=server.port(), ctx).await,
+        #[cfg(feature = "vps")]
+        Discovery::VpsDial { ip, knock_ports } => start_vps_client(ip, knock_ports, ctx).await,
+    }
+}
+
+#[cfg(feature = "vps")]
+async fn start_vps_client(server: IpAddr, knock_ports: std::ops::RangeInclusive<u16>, ctx: ModeContext) -> Result<ModeStarted> {
             let config = crate::vps::ClientConfig {
                 server,
+                knock_ports,
                 pair: vps_pair(&ctx),
                 bind_ip: ctx.bind_ip,
                 bind_ifindex: ctx.options.bind_ifindex,
@@ -105,8 +117,6 @@ async fn start_mode_of(discovery: Discovery, ctx: ModeContext) -> Result<ModeSta
             };
             let tasks = crate::vps::start_client(&ctx.label, config, ctx.factory.clone()).await?;
             Ok(ModeStarted { tasks, hole_records: None, registration: None })
-        }
-    }
 }
 
 #[cfg(feature = "vps")]

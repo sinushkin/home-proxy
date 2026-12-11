@@ -288,4 +288,6 @@ message RelayOpen {
 message RelayReady {
   uint32 token = 1;
   uint32 port = 2;
+  // Порт, с которого релей пойдёт на порт дыры сервера: сервер пишет на него первым (0 — не сообщён).
+  uint32 server_side_port = 3;
 }

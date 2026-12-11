@@ -15,7 +15,9 @@
 //!   VPS_PORTS — диапазон портов слотов `начало-конец` (40001-49999), общий для всех клиентов;
 //!   CLIENTS_FILE — файл клиентов (clients.txt);
 //!   RELAYS_FILE — файл релеев `vps-relay` (relays.txt; нет файла — без релеев): GUID релея на
-//!   строку. Релей приходит к серверу сам (как клиент), сервер раз в минуту сообщает клиентам
+//!   строку. Релей приходит к серверу сам (как клиент), а если после GUID указано `ip:от-до` —
+//!   сервер сам приходит к нему на случайные порты из диапазона (50–100 каналов). Раз в минуту сервер
+//!   сообщает клиентам
 //!   подключённые релеи, и часть новых дыр клиенты ведут через них (`connection::vps::relay`).
 //!   Читается при запуске; имя релея (первая группа GUID) не должно совпадать с именем клиента;
 //!   VPS_RELAY_SHARE — доля новых дыр клиентов через релеи, % (50);
@@ -176,8 +178,13 @@ async fn run(settings: Settings) -> Result<()> {
     log::info!("vps-server: белый IP {public_ip}, порт знакомства {bootstrap_port}, порты слотов {}-{}", ports.start(), ports.end());
     // Релеи приходят сами; держим их подключения всё время работы.
     let mut relays = Vec::new();
-    for relay_id in relay_ids(&settings) {
-        relays.push(vps::relay::accept(&bootstrap, public_ip, server_id, relay_id, MultiLinkOptions::default()).await?);
+    for (relay_id, target) in relay_list(&settings) {
+        relays.push(match target {
+            None => vps::relay::accept(&bootstrap, public_ip, server_id, relay_id, MultiLinkOptions::default()).await?,
+            Some((ip, knock_ports)) => {
+                vps::relay::dial(&bootstrap, ip, knock_ports, server_id, relay_id, vps::relay::link_options()).await?
+            }
+        });
     }
     if !relays.is_empty() {
         log::info!("vps-server: релеев {}, доля новых дыр клиентов через них {share}%", relays.len());
@@ -194,12 +201,49 @@ async fn run(settings: Settings) -> Result<()> {
     result
 }
 
-/// GUID релеев из `RELAYS_FILE` (relays.txt рядом с настройками); нет файла — релеев нет. Релей с
+/// Порты знакомства релея, к которому сервер приходит сам: `ip:от-до`.
+type RelayTarget = (IpAddr, RangeInclusive<u16>);
+
+fn parse_target(value: &str) -> Option<RelayTarget> {
+    let (ip, ports) = value.rsplit_once(':')?;
+    Some((ip.parse().ok()?, parse_ports(ports).ok().filter(|p| *p.start() != 0)?))
+}
+
+/// Разбор файла релеев: на строке GUID релея и, если сервер приходит к нему сам, `ip:от-до`.
+fn parse_relays(text: &str) -> (Vec<(Uuid, Option<RelayTarget>)>, Vec<String>) {
+    let (mut relays, mut problems) = (Vec::new(), Vec::new());
+    let mut targets = std::collections::HashMap::new();
+    let mut ids = String::new();
+    for (n, line) in text.lines().enumerate() {
+        let mut words = line.split_whitespace();
+        let id = words.next().filter(|w| !w.starts_with('#')).unwrap_or("");
+        let target = words.next().filter(|w| !id.is_empty() && !w.starts_with('#'));
+        match (id.parse::<Uuid>(), target.map(parse_target)) {
+            (Ok(_), Some(None)) => {
+                problems.push(format!("строка {}: ожидается «GUID ip:от-до», строка пропущена", n + 1));
+                ids.push('\n');
+                continue;
+            }
+            (Ok(uuid), Some(Some(target))) => {
+                targets.insert(uuid, target);
+            }
+            _ => {}
+        }
+        ids.push_str(id);
+        ids.push('\n');
+    }
+    let (clients, more) = parse_clients(&ids);
+    problems.extend(more);
+    relays.extend(clients.into_iter().map(|id| (id, targets.remove(&id))));
+    (relays, problems)
+}
+
+/// Релеи из `RELAYS_FILE` (relays.txt рядом с настройками); нет файла — релеев нет. Релей с
 /// именем клиента (первая группа GUID) пропускаем: порт знакомства различает их по имени.
-fn relay_ids(settings: &Settings) -> Vec<Uuid> {
+fn relay_list(settings: &Settings) -> Vec<(Uuid, Option<RelayTarget>)> {
     let path = settings.resolve(&settings.get("RELAYS_FILE").unwrap_or_else(|| "relays.txt".into()));
     let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
-    let (relays, problems) = parse_clients(&text);
+    let (relays, problems) = parse_relays(&text);
     for problem in problems {
         log::warn!("{}: {problem}", path.display());
     }
@@ -208,7 +252,7 @@ fn relay_ids(settings: &Settings) -> Vec<Uuid> {
         .unwrap_or_default();
     relays
         .into_iter()
-        .filter(|id| {
+        .filter(|(id, _)| {
             let clash = clients.contains(&peer_name(id));
             if clash {
                 log::warn!("{}: релей {} совпадает по имени с клиентом, пропущен", path.display(), peer_name(id));
@@ -270,6 +314,15 @@ mod tests {
     fn bootstrap_port_must_be_outside_the_slot_range() {
         let text = "VPS_PUBLIC_IP=203.0.113.10\nVPS_BOOTSTRAP_PORT=40005\nVPS_PORTS=40001-40010\n";
         assert!(public_settings(&settings_from(text)).is_err());
+    }
+
+    #[test]
+    fn relay_line_may_name_the_ports_to_dial() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let text = format!("# релеи\n{a}\n{b} 203.0.113.20:40500-40599 # к нему приходим сами\n{c} 203.0.113.20\n");
+        let (relays, problems) = parse_relays(&text);
+        assert_eq!(relays, vec![(a, None), (b, Some(("203.0.113.20".parse().unwrap(), 40500..=40599)))]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]

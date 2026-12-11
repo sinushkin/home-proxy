@@ -9,6 +9,8 @@
 //!   пришёл к серверу);
 //!   RELAY_BOOTSTRAP_PORT — порт знакомства для клиентов (40000);
 //!   RELAY_PORTS — порты сессий `a-b` (40001-49999);
+//!   RELAY_SERVER_PORTS, RELAY_SERVER_SLOTS — сервер приходит к релею сам: порты знакомства и порты
+//!   каналов «сервер — релей» `a-b` (каналов не меньше 200); из VPS_SERVER тогда нужен только IP;
 //!   RUST_LOG, LOG_TARGET, LOG_FILE — логи (`hp-logging`).
 //! Брандмауэр релея должен пропускать входящий UDP на порт знакомства и `RELAY_PORTS`.
 
@@ -31,6 +33,16 @@ async fn main() -> Result<()> {
     let get = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let need = |name: &str| get(name).with_context(|| format!("не задан {name}"));
     let id = |name: &str| -> Result<Uuid> { need(name)?.parse().with_context(|| format!("{name}: некорректный GUID")) };
+    let range = |name: &str| -> Result<Option<RangeInclusive<u16>>> {
+        get(name).map(|v| ports(&v).with_context(|| format!("{name}: ожидается «a-b»"))).transpose()
+    };
+    let listen = match range("RELAY_SERVER_PORTS")? {
+        None => None,
+        Some(knock_ports) => Some(relay::ListenConfig {
+            knock_ports,
+            slot_ports: range("RELAY_SERVER_SLOTS")?.context("с RELAY_SERVER_PORTS нужен RELAY_SERVER_SLOTS")?,
+        }),
+    };
     let config = relay::RelayConfig {
         server: vps::parse_server(&need("VPS_SERVER")?).context("VPS_SERVER: ожидается ip или ip:порт")?,
         my_id: id("MY_ID")?,
@@ -38,7 +50,8 @@ async fn main() -> Result<()> {
         public_ip: get("RELAY_PUBLIC_IP").map(|v| v.parse()).transpose().context("RELAY_PUBLIC_IP: ожидается IP")?,
         bootstrap_port: get("RELAY_BOOTSTRAP_PORT").map_or(Ok(vps::DEFAULT_BOOTSTRAP_PORT), |v| v.parse()).context("RELAY_BOOTSTRAP_PORT")?,
         ports: get("RELAY_PORTS").map_or(Some(vps::DEFAULT_SLOT_PORTS), |v| ports(&v)).context("RELAY_PORTS: ожидается «a-b»")?,
-        options: MultiLinkOptions::default(),
+        options: if listen.is_some() { relay::link_options() } else { MultiLinkOptions::default() },
+        listen,
     };
     let _relay = relay::start(config).await?;
     tokio::signal::ctrl_c().await.context("ожидание сигнала")?;

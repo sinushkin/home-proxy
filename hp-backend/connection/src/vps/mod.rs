@@ -119,6 +119,9 @@ const COMMAND_QUEUE: usize = 16;
 /// Очередь запросов знакомства к актору клиента: запросов ~по одному в секунду на слот.
 const KNOCK_QUEUE: usize = 64;
 
+/// Сколько пустых пакетов сервер шлёт на исходящий порт сессии релея, чтобы начать поток первым.
+const PRIME_PACKETS: usize = 3;
+
 /// Сколько раз пробуем занять случайный порт из диапазона, прежде чем сдаться.
 const BIND_ATTEMPTS: usize = 64;
 
@@ -126,6 +129,14 @@ const BIND_ATTEMPTS: usize = 64;
 pub fn parse_server(value: &str) -> Option<SocketAddr> {
     let value = value.trim();
     value.parse().ok().or_else(|| Some(SocketAddr::new(value.parse().ok()?, DEFAULT_BOOTSTRAP_PORT)))
+}
+
+/// Случайный порт из непустого диапазона.
+fn random_port(ports: &RangeInclusive<u16>) -> u16 {
+    let span = u32::from(ports.end().saturating_sub(*ports.start())) + 1;
+    let [a, b, c, d, ..] = Uuid::new_v4().into_bytes();
+    // Остаток меньше `span` ≤ 65536, поэтому в u16 помещается.
+    ports.start() + (u32::from_le_bytes([a, b, c, d]) % span) as u16
 }
 
 /// Вести ли новую дыру через релей: держим долю `share` % среди дыр набора (`relayed` из `total`).
@@ -196,6 +207,7 @@ async fn lease_and_bind(ports: &Arc<PortPool>) -> Result<(PortLease, UdpSocket)>
 #[derive(Clone)]
 pub struct Bootstrap {
     commands: mpsc::Sender<Command>,
+    /// Первый порт знакомства: с него уходит то, что не отвечает на конкретный запрос.
     socket: Arc<UdpSocket>,
     ports: Arc<PortPool>,
     /// Релеи процесса: кто подключён, их порты знакомства, поручения сессий (`relay::Relays`).
@@ -239,13 +251,24 @@ impl Bootstrap {
     /// Занимает порт знакомства и запускает листенер (один на процесс). `ports` — банк портов
     /// слотов, общий для всех клиентов; порт знакомства в него входить не может.
     pub async fn bind(port: u16, ports: RangeInclusive<u16>) -> Result<Self> {
-        anyhow::ensure!(!ports.contains(&port), "порт знакомства {port} внутри диапазона слотов");
-        let socket = Arc::new(
-            UdpSocket::bind(("0.0.0.0", port)).await.with_context(|| format!("не удалось занять порт знакомства {port}"))?,
+        Self::bind_range(port..=port, ports).await
+    }
+
+    /// То же, но знакомство — на любом порту из `listen`: клиент стучится на случайный из них.
+    pub async fn bind_range(listen_ports: RangeInclusive<u16>, ports: RangeInclusive<u16>) -> Result<Self> {
+        anyhow::ensure!(
+            listen_ports.start() > ports.end() || listen_ports.end() < ports.start(),
+            "порты знакомства {listen_ports:?} пересекаются с диапазоном слотов {ports:?}"
         );
+        let mut sockets = Vec::new();
+        for port in listen_ports.clone() {
+            let socket = UdpSocket::bind(("0.0.0.0", port)).await.with_context(|| format!("не удалось занять порт знакомства {port}"))?;
+            sockets.push(Arc::new(socket));
+        }
+        let socket = sockets.first().context("пустой диапазон портов знакомства")?.clone();
         let (commands, commands_rx) = mpsc::channel(COMMAND_QUEUE);
-        log::info!("VPS-сервер: порт знакомства {port}");
-        tokio::spawn(listen(socket.clone(), commands_rx));
+        log::info!("VPS-сервер: порты знакомства {}-{}", listen_ports.start(), listen_ports.end());
+        tokio::spawn(listen(sockets, commands_rx));
         Ok(Self { commands, socket, ports: PortPool::new(ports), relays: Arc::new(relay::Relays::default()) })
     }
 
@@ -266,7 +289,7 @@ impl Bootstrap {
             return;
         }
         let Ok(name) = std::str::from_utf8(&packet[..NAME_LEN]) else { return };
-        let knock = Knock { packet: packet[NAME_LEN..].to_vec(), from, via: Some(relay) };
+        let knock = Knock { packet: packet[NAME_LEN..].to_vec(), from, via: Some(relay), socket: None };
         let _ = self.commands.send(Command::Inject { name: name.to_string(), knock }).await;
     }
 
@@ -306,6 +329,8 @@ struct Knock {
     from: SocketAddr,
     /// Пришёл через релей (его имя): ответ — через него же, дыра — сессией на нём.
     via: Option<String>,
+    /// Сокет порта знакомства, на который пришёл запрос: отвечаем с него же.
+    socket: Option<Arc<UdpSocket>>,
 }
 
 /// Сообщения дыр сервера актору своего клиента.
@@ -352,20 +377,34 @@ pub(crate) async fn start_server(label: &crate::label::Label, config: ServerConf
     Ok(tasks)
 }
 
-/// Листенер порта знакомства: команды регистрации и раздача запросов по открытому имени.
-async fn listen(socket: Arc<UdpSocket>, mut commands: mpsc::Receiver<Command>) {
-    let mut clients: HashMap<String, (Uuid, mpsc::Sender<Knock>)> = HashMap::new();
+/// Читает один порт знакомства и отдаёт запросы с открытым именем клиента листенеру.
+async fn read_knocks(socket: Arc<UdpSocket>, knocks: mpsc::Sender<(String, Knock)>) {
     let mut buf = [0u8; 1500];
     loop {
+        let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
+        if n <= NAME_LEN {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(&buf[..NAME_LEN]) else { continue };
+        let knock = Knock { packet: buf[NAME_LEN..n].to_vec(), from, via: None, socket: Some(socket.clone()) };
+        if knocks.send((name.to_string(), knock)).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Листенер портов знакомства: команды регистрации и раздача запросов по открытому имени.
+async fn listen(sockets: Vec<Arc<UdpSocket>>, mut commands: mpsc::Receiver<Command>) {
+    let mut clients: HashMap<String, (Uuid, mpsc::Sender<Knock>)> = HashMap::new();
+    let (knocks_tx, mut incoming) = mpsc::channel(KNOCK_QUEUE);
+    // Читатели портов живут, пока жив листенер.
+    let _readers: Vec<AbortOnDrop> =
+        sockets.into_iter().map(|socket| AbortOnDrop(tokio::spawn(read_knocks(socket, knocks_tx.clone())))).collect();
+    loop {
         tokio::select! {
-            received = socket.recv_from(&mut buf) => {
-                let Ok((n, from)) = received else { continue };
-                if n <= NAME_LEN {
-                    continue;
-                }
-                let Ok(name) = std::str::from_utf8(&buf[..NAME_LEN]) else { continue };
-                if let Some((_, knocks)) = clients.get(name) {
-                    let _ = knocks.try_send(Knock { packet: buf[NAME_LEN..n].to_vec(), from, via: None });
+            Some((name, knock)) = incoming.recv() => {
+                if let Some((_, knocks)) = clients.get(&name) {
+                    let _ = knocks.try_send(knock);
                 }
             }
             command = commands.recv() => match command {
@@ -610,7 +649,7 @@ impl ClientActor {
             match &knock.via {
                 Some(relay) => self.relays.reply(relay, knock.from, packet).await,
                 None => {
-                    let _ = self.socket.send_to(&packet, knock.from).await;
+                    let _ = knock.socket.as_ref().unwrap_or(&self.socket).send_to(&packet, knock.from).await;
                 }
             }
         }
@@ -678,7 +717,15 @@ impl ServerHole {
         let endpoint = match &self.relay {
             None => SocketAddr::new(self.public_ip, port),
             Some((relays, name)) => match relays.open(name, port).await {
-                Some(endpoint) => {
+                Some((endpoint, back)) => {
+                    // Первым по паре «релей — наш порт» пишем мы: на пути может стоять фильтр,
+                    // пропускающий только поток, начатый сервером. Делаем это до ответа клиенту —
+                    // раньше релею нечего пересылать.
+                    if let Some(back) = back {
+                        for _ in 0..PRIME_PACKETS {
+                            let _ = socket.send_to(&Uuid::new_v4().into_bytes(), back).await;
+                        }
+                    }
                     log::info!("{label}дыра {slot}: через релей {name}, клиенту — {endpoint}");
                     self.base.via = Some(Arc::from(name.as_str()));
                     endpoint
@@ -728,7 +775,9 @@ impl ServerHole {
 
 /// Настройки клиента.
 pub(crate) struct ClientConfig {
-    pub server: SocketAddr,
+    pub server: IpAddr,
+    /// Порты знакомства сервера: каждый запрос — на случайный из них.
+    pub knock_ports: RangeInclusive<u16>,
     pub pair: Pair,
     pub bind_ip: IpAddr,
     pub bind_ifindex: Option<u32>,
@@ -741,14 +790,16 @@ pub(crate) struct ClientConfig {
 /// Сокет знакомства клиента: запросы серверу и разбор ответов по дырам.
 struct ClientBootstrap {
     socket: UdpSocket,
-    server: SocketAddr,
+    server: IpAddr,
+    knock_ports: RangeInclusive<u16>,
     send: SendKeys,
     name: String,
 }
 
 impl ClientBootstrap {
-    /// Шлёт запрос на порт знакомства `to` (сервер или релей) раз в `ASK_INTERVAL`, пока хэндл жив.
-    fn ask(self: &Arc<Self>, record: Rendezvous, to: SocketAddr) -> AbortOnDrop {
+    /// Шлёт запрос на порт знакомства релея `relay`, а без него — на случайный порт знакомства
+    /// сервера, раз в `ASK_INTERVAL`, пока хэндл жив.
+    fn ask(self: &Arc<Self>, record: Rendezvous, relay: Option<SocketAddr>) -> AbortOnDrop {
         let this = self.clone();
         AbortOnDrop(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(ASK_INTERVAL);
@@ -757,6 +808,7 @@ impl ClientBootstrap {
                 // Каждый раз заново: у каждого пакета свой счётчик в подписи.
                 let mut packet = this.name.clone().into_bytes();
                 packet.extend_from_slice(&codec::encode(&wrap(record.clone()), &this.send));
+                let to = relay.unwrap_or_else(|| SocketAddr::new(this.server, random_port(&this.knock_ports)));
                 let _ = this.socket.send_to(&packet, to).await;
             }
         }))
@@ -789,8 +841,9 @@ pub(crate) async fn start_client(label: &crate::label::Label, config: ClientConf
     let socket = crate::bind::udp(config.bind_ip, 0, config.bind_ifindex).await.context("сокет знакомства")?;
     let (send, recv) = config.pair.secret.bootstrap_keys();
     let name = peer_name(&config.pair.my_peer_id);
-    let boot = Arc::new(ClientBootstrap { socket, server: config.server, send, name });
-    log::info!("{label}VPS-клиент: сервер {}", config.server);
+    let (server, knock_ports) = (config.server, config.knock_ports);
+    log::info!("{label}VPS-клиент: сервер {server}, порты знакомства {}-{}", knock_ports.start(), knock_ports.end());
+    let boot = Arc::new(ClientBootstrap { socket, server, knock_ports, send, name });
 
     let offers = Offers::default();
     let (ended_tx, ended_rx) = mpsc::unbounded_channel();
@@ -1051,7 +1104,7 @@ impl ClientHole {
         let my_session = Uuid::new_v4();
         let asking = self.boot.ask(
             self.pair.record(slot, my_session, SocketAddr::from(([0, 0, 0, 0], port)), self.started_ms),
-            self.relay.unwrap_or(self.boot.server),
+            self.relay,
         );
         let deadline = tokio::time::sleep(OPEN_TIMEOUT);
         tokio::pin!(deadline);
@@ -1123,6 +1176,15 @@ mod integration;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn knock_port_is_random_and_stays_in_range() {
+        let ports = 40500..=40599u16;
+        let seen: std::collections::HashSet<u16> = (0..5000).map(|_| super::random_port(&ports)).collect();
+        assert!(seen.iter().all(|p| ports.contains(p)), "порт вне диапазона");
+        assert_eq!(seen.len(), 100, "за 5000 запросов должны выпасть все порты");
+        assert_eq!(super::random_port(&(7..=7)), 7);
+    }
+
     use super::*;
 
     #[test]
@@ -1177,7 +1239,7 @@ mod tests {
         let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
         let addr = server.local_addr().unwrap();
         let (commands_tx, commands_rx) = mpsc::channel(8);
-        tokio::spawn(listen(server, commands_rx));
+        tokio::spawn(listen(vec![server], commands_rx));
         let (knocks_tx, mut knocks) = mpsc::channel(8);
         commands_tx.send(Command::Register { name: "0a1b2c3d".into(), token: Uuid::new_v4(), knocks: knocks_tx }).await.unwrap();
         let client = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
