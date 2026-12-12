@@ -11,11 +11,15 @@
 //!   релей → сервер   RelayHello { ip, порт знакомства }        раз в 30 с; пустой ip — адрес, с которого пришёл
 //!   клиент → релей   запрос знакомства (как серверу)
 //!   релей → сервер   RelayKnock { пакет, откуда }              ключей клиентов релей не знает
-//!   сервер → релей   RelayOpen { token, порт дыры сервера P }  сервер завёл дыру
-//!   релей → сервер   RelayReady { token, порт релея Q }        сессия Q ↔ сервер:P
+//!   сервер → релей   RelayOpen { token }                       сервер завёл дыру (порт P)
+//!   релей → сервер   RelayReady { token, порт релея Q }        канал клиента `token` на порту Q
 //!   сервер → релей   RelayReply { ответ, кому }                «твоя дыра — релей:Q», с порта знакомства релея
-//!   клиент ↔ релей:Q ↔ сервер:P                                пакеты как есть, подпись сквозная
+//!   клиент ↔ релей:Q ═ кадры по каналам релея ═ сервер → 127.0.0.1:P
 //! ```
+//!
+//! Пакеты клиента едут между релеем и сервером кадрами `номер канала (2 байта) ‖ датаграмма` по уже открытым каналам
+//! набора (`LINK_MIN..=LINK_MAX`), поэтому новый канал клиента не требует нового потока между
+//! релеем и сервером. На сервере кадр попадает в дыру через сокет на 127.0.0.1.
 //!
 //! Раз в минуту сервер шлёт каждому клиенту `RelayOffer`: порты знакомства подключённых релеев и
 //! долю новых дыр через них (`announce`).
@@ -28,13 +32,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use super::{lease_and_bind, Bootstrap, NAME_LEN};
 use crate::auth::peer_name;
 use crate::discovery::Discovery;
-use crate::multilink::{AbortOnDrop, Control, LinkRegistry, LinkStatus, MultiLink, MultiLinkOptions};
+use crate::multilink::{AbortOnDrop, Control, LinkRegistry, LinkStatus, MultiLink, MultiLinkOptions, Relayed};
+use crate::pool::Packet;
+use crate::holes::PoolPolicy;
 use crate::port_pool::{PortLease, PortPool};
 use crate::proto::{RelayHello, RelayKnock, RelayOffer, RelayOpen, RelayReady, RelayReply};
 
@@ -66,6 +72,8 @@ const SESSION_IDLE: Duration = Duration::from_secs(120);
 const BUF: usize = 2048;
 /// Очередь служебных сообщений релея от обоих наборов каналов.
 const CONTROL_QUEUE: usize = 64;
+/// Очередь пакетов одного канала клиента.
+const SESSION_QUEUE: usize = 256;
 
 // ---------------------------------------------------------------------------------------------
 // Сервер
@@ -103,9 +111,11 @@ struct Inner {
     /// Доля новых дыр через релеи, % (`None` — по умолчанию).
     share: Option<u8>,
     relays: HashMap<String, Entry>,
-    next_token: u32,
+    next_token: u16,
     /// Поручения сессий, ждущие `RelayReady`: token → порт релея.
-    pending: HashMap<u32, oneshot::Sender<(u16, u16)>>,
+    pending: HashMap<u16, oneshot::Sender<u16>>,
+    /// Каналы клиентов: token → очередь пакетов в дыру сервера.
+    sessions: HashMap<u16, mpsc::Sender<Packet>>,
 }
 
 #[derive(Default)]
@@ -209,32 +219,56 @@ impl Relays {
         }
     }
 
-    /// Поручить релею `name` сессию на порт дыры сервера `server_port`: адрес сессии для клиента и
-    /// адрес, с которого релей пойдёт к нам (если сообщил).
-    pub(crate) async fn open(&self, name: &str, server_port: u16) -> Option<(SocketAddr, Option<SocketAddr>)> {
+    /// Поручить релею `name` канал клиента для дыры сервера на порту `server_port`: адрес для клиента.
+    /// Пакеты между релеем и этой дырой дальше носит задача `pump`.
+    pub(crate) async fn open(self: &Arc<Self>, name: &str, server_port: u16) -> Option<SocketAddr> {
+        // Дыра сервера видит клиента как локальный сокет.
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.ok()?;
+        socket.connect(("127.0.0.1", server_port)).await.ok()?;
+        let (to_hole, from_relay) = mpsc::channel(SESSION_QUEUE);
         let (link, public, token, rx) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner.relays.get(name)?;
             let (link, public) = (entry.best()?, entry.public?);
-            inner.next_token = inner.next_token.wrapping_add(1);
-            let token = inner.next_token;
+            // Ожидания, брошенные на полпути (задачу дыры прервали), больше никто не ждёт.
+            inner.pending.retain(|_, tx| !tx.is_closed());
+            // Начало случайное: после перезапуска номера не совпадают с каналами прошлого запуска.
+            if inner.next_token == 0 {
+                inner.next_token = u16::from_le_bytes(Uuid::new_v4().into_bytes()[..2].try_into().expect("2 байта"));
+            }
+            // Занятые номера пропускаем: после круга номер не должен достаться второму каналу.
+            let token = (0..=u16::MAX).find_map(|_| {
+                inner.next_token = inner.next_token.wrapping_add(1);
+                (!inner.sessions.contains_key(&inner.next_token) && !inner.pending.contains_key(&inner.next_token)).then_some(inner.next_token)
+            })?;
             let (tx, rx) = oneshot::channel();
             inner.pending.insert(token, tx);
             (link, public, token, rx)
         };
-        let sent = link.send_control(Control::RelayOpen(RelayOpen { token, server_port: u32::from(server_port) })).await;
+        let sent = link.send_control(Control::RelayOpen(RelayOpen { token: u32::from(token) })).await;
         let port = match sent {
             Ok(_) => tokio::time::timeout(OPEN_WAIT, rx).await.ok().and_then(Result::ok),
             Err(_) => None,
         };
         self.inner.lock().unwrap().pending.remove(&token);
-        let (front, back) = port?;
-        Some((SocketAddr::new(public.ip(), front), (back != 0).then(|| SocketAddr::new(public.ip(), back))))
+        let port = port?;
+        // Канал заносим только теперь, вместе с задачей, которая его по таймауту уберёт: пакеты
+        // клиента раньше ответа всё равно не придут.
+        self.inner.lock().unwrap().sessions.insert(token, to_hole);
+        tokio::spawn(pump(self.clone(), name.to_string(), token, socket, from_relay));
+        Some(SocketAddr::new(public.ip(), port))
     }
 
-    fn ready(&self, token: u32, port: u16, back: u16) {
+    fn ready(&self, token: u16, port: u16) {
         if let Some(tx) = self.inner.lock().unwrap().pending.remove(&token) {
-            let _ = tx.send((port, back));
+            let _ = tx.send(port);
+        }
+    }
+
+    /// Пакет клиента, пришедший от релея: в дыру своего канала.
+    fn data(&self, data: Relayed) {
+        if let Some(to_hole) = self.inner.lock().unwrap().sessions.get(&data.token) {
+            let _ = to_hole.try_send(data.packet);
         }
     }
 
@@ -250,6 +284,28 @@ impl Relays {
         relays.sort();
         RelayOffer { relays, share: u32::from(share), valid_secs: VALID.as_secs() as u32 }
     }
+}
+
+/// Канал клиента на сервере: пакеты релея — в дыру, ответы дыры — релею. Живёт, пока есть пакеты.
+async fn pump(relays: Arc<Relays>, name: String, token: u16, socket: UdpSocket, mut from_relay: mpsc::Receiver<Packet>) {
+    let mut buf = [0u8; BUF];
+    let idle = tokio::time::sleep(SESSION_IDLE);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            Some(packet) = from_relay.recv() => {
+                let _ = socket.send(&packet).await;
+            }
+            // Ошибка здесь — дыра закрыта (ICMP port unreachable): ждём простоя.
+            Ok(n) = socket.recv(&mut buf) => {
+                let Some(link) = relays.link(&name) else { continue };
+                let _ = link.send_relayed(token, &buf[..n]).await;
+            }
+            _ = &mut idle => break,
+        }
+        idle.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE);
+    }
+    relays.inner.lock().unwrap().sessions.remove(&token);
 }
 
 /// Сообщает клиенту разрешённые релеи: как только они есть и у клиента есть живые дыры, затем раз в
@@ -283,10 +339,20 @@ pub(crate) async fn announce(relays: Arc<Relays>, registry: Arc<Mutex<LinkRegist
     }
 }
 
-/// Настройки набора «сервер — релей»: порт знакомства — новый на каждую попытку, чтобы пара
+/// Каналов между сервером и релеем (в каждом направлении): по ним идут пакеты всех клиентов.
+pub const LINK_MIN: usize = 50;
+pub const LINK_MAX: usize = 100;
+
+/// Настройки набора «сервер — релей» (одни и те же на обеих сторонах).
+pub fn link_options() -> MultiLinkOptions {
+    let defaults = MultiLinkOptions::default();
+    MultiLinkOptions { pool: PoolPolicy { min_active: LINK_MIN, max_total: LINK_MAX, ..defaults.pool }, ..defaults }
+}
+
+/// Любые настройки набора «сервер — релей»: порт знакомства — новый на каждую попытку, чтобы пара
 /// портов, на которой фильтр уже видел «неверного» первого, не использовалась снова.
 fn channel_options(options: MultiLinkOptions) -> MultiLinkOptions {
-    MultiLinkOptions { fresh_knock_port: true, ..options }
+    MultiLinkOptions { relay_channel: true, ..options }
 }
 
 /// Подключение релея к серверу (сторона сервера): наборы каналов и разбор сообщений релея.
@@ -334,6 +400,7 @@ fn listen_relay(
     incoming: tokio::sync::mpsc::Receiver<crate::multilink::Incoming>,
 ) -> AbortOnDrop {
     let mut control = link.take_control().expect("приёмник служебных сообщений забираем один раз");
+    let mut relayed = link.take_relayed().expect("приёмник пересланных пакетов забираем один раз");
     let link = Arc::downgrade(link);
     AbortOnDrop(tokio::spawn({
         async move {
@@ -347,6 +414,10 @@ fn listen_relay(
                         Some(message) => message,
                         None => return,
                     },
+                    Some(data) = relayed.recv() => {
+                        bootstrap.relays.data(data);
+                        continue;
+                    }
                     _ = check.tick() => {
                         let Some(relay) = link.upgrade() else { return };
                         let now = relay.packet_totals().1;
@@ -374,8 +445,8 @@ fn listen_relay(
                         }
                     }
                     Control::RelayReady(ready) => {
-                        if let Ok(port) = u16::try_from(ready.port) {
-                            bootstrap.relays.ready(ready.token, port, u16::try_from(ready.server_side_port).unwrap_or(0));
+                        if let (Ok(token), Ok(port)) = (u16::try_from(ready.token), u16::try_from(ready.port)) {
+                            bootstrap.relays.ready(token, port);
                         }
                     }
                     _ => {}
@@ -441,11 +512,14 @@ pub async fn start(config: RelayConfig) -> Result<Relay> {
     }
     let (control_tx, control) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
     let (mut links, mut forwards) = (Vec::new(), Vec::new());
+    let sessions = Sessions::default();
     for (label, discovery) in discoveries {
         let (link, incoming) =
             MultiLink::start_discovery(label, discovery, config.my_id, config.server_id, channel_options(config.options)).await?;
         let from = link.take_control().expect("приёмник служебных сообщений забираем один раз");
         forwards.push(AbortOnDrop(tokio::spawn(forward_control(from, incoming, control_tx.clone()))));
+        let relayed = link.take_relayed().expect("приёмник пересланных пакетов забираем один раз");
+        forwards.push(AbortOnDrop(tokio::spawn(deliver(relayed, sessions.clone()))));
         links.push(Arc::new(link));
     }
     log::info!(
@@ -457,7 +531,7 @@ pub async fn start(config: RelayConfig) -> Result<Relay> {
         config.ports.end()
     );
     let weak = links.iter().map(Arc::downgrade).collect();
-    let task = tokio::spawn(serve(config, boot, pool, weak, control, forwards));
+    let task = tokio::spawn(serve(config, boot, pool, weak, sessions, control, forwards));
     Ok(Relay { links, _task: AbortOnDrop(task) })
 }
 
@@ -479,6 +553,7 @@ async fn serve(
     boot: Arc<UdpSocket>,
     pool: Arc<PortPool>,
     links: Vec<Weak<MultiLink>>,
+    sessions: Sessions,
     mut control: tokio::sync::mpsc::Receiver<Control>,
     _forwards: Vec<AbortOnDrop>,
 ) {
@@ -512,14 +587,17 @@ async fn serve(
                     }
                 }
                 Some(Control::RelayOpen(open)) => {
-                    let Ok(server_port) = u16::try_from(open.server_port) else { continue };
-                    match open_session(&pool, SocketAddr::new(config.server.ip(), server_port)).await {
-                        Ok((port, back)) => {
-                            log::info!("сессия {}: порт {port} ↔ сервер:{server_port}", open.token);
-                            let ready = RelayReady { token: open.token, port: u32::from(port), server_side_port: u32::from(back) };
-                            let _ = server.send_control(Control::RelayReady(ready)).await;
+                    let Ok(token) = u16::try_from(open.token) else { continue };
+                    match lease_and_bind(&pool).await {
+                        Ok((lease, front)) => {
+                            let port = lease.port();
+                            log::info!("канал клиента {}: порт {port}", open.token);
+                            let (to_client, from_server) = mpsc::channel(SESSION_QUEUE);
+                            sessions.lock().unwrap().insert(token, to_client);
+                            tokio::spawn(forward(front, lease, token, links.clone(), from_server, sessions.clone()));
+                            let _ = server.send_control(Control::RelayReady(RelayReady { token: open.token, port: u32::from(port) })).await;
                         }
-                        Err(e) => log::warn!("сессия {}: {e:#}", open.token),
+                        Err(e) => log::warn!("канал клиента {}: {e:#}", open.token),
                     }
                 }
                 Some(_) => {}
@@ -543,43 +621,84 @@ async fn serve(
     }
 }
 
-/// Сессия: порт для клиента из банка и сокет к порту дыры сервера; пакеты — как есть. Возвращает
-/// порт для клиента и порт, с которого пойдём к серверу.
-async fn open_session(pool: &Arc<PortPool>, server: SocketAddr) -> Result<(u16, u16)> {
-    let (lease, front) = lease_and_bind(pool).await?;
-    let back = UdpSocket::bind(("0.0.0.0", 0)).await.context("сокет к серверу")?;
-    back.connect(server).await.context("connect к серверу")?;
-    let port = lease.port();
-    let back_port = back.local_addr().context("порт сокета к серверу")?.port();
-    tokio::spawn(forward(front, back, lease));
-    Ok((port, back_port))
+/// Каналы клиентов на релее: token → очередь пакетов клиенту.
+type Sessions = Arc<Mutex<HashMap<u16, mpsc::Sender<Packet>>>>;
+
+/// Раскладывает пакеты сервера по каналам клиентов.
+async fn deliver(mut relayed: mpsc::Receiver<Relayed>, sessions: Sessions) {
+    while let Some(data) = relayed.recv().await {
+        if let Some(to_client) = sessions.lock().unwrap().get(&data.token) {
+            let _ = to_client.try_send(data.packet);
+        }
+    }
 }
 
-async fn forward(front: UdpSocket, back: UdpSocket, _lease: PortLease) {
-    let (mut from_client, mut from_server) = ([0u8; BUF], [0u8; BUF]);
+/// Канал клиента: пакеты клиента — серверу кадрами, пакеты сервера — клиенту.
+async fn forward(
+    front: UdpSocket,
+    _lease: PortLease,
+    token: u16,
+    links: Vec<Weak<MultiLink>>,
+    mut from_server: mpsc::Receiver<Packet>,
+    sessions: Sessions,
+) {
+    let mut buf = [0u8; BUF];
     let mut client: Option<SocketAddr> = None;
     let idle = tokio::time::sleep(SESSION_IDLE);
     tokio::pin!(idle);
     loop {
         tokio::select! {
-            received = front.recv_from(&mut from_client) => {
+            received = front.recv_from(&mut buf) => {
                 let Ok((n, from)) = received else { continue };
                 // Адрес клиента — откуда пришёл последний пакет (у клиента может смениться маппинг).
                 client = Some(from);
-                let _ = back.send(&from_client[..n]).await;
-                idle.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE);
-            }
-            received = back.recv(&mut from_server) => {
-                let Ok(n) = received else { continue };
-                if let Some(client) = client {
-                    let _ = front.send_to(&from_server[..n], client).await;
+                let best = links.iter().filter_map(Weak::upgrade).max_by_key(|l| l.live_count());
+                if let Some(server) = best {
+                    let _ = server.send_relayed(token, &buf[..n]).await;
                 }
-                idle.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE);
             }
-            _ = &mut idle => {
-                log::debug!("сессия на порту {}: простой, закрыта", front.local_addr().map_or(0, |a| a.port()));
-                return;
-            }
+            // `None` — канал с этим номером заменён новым (перезапуск сервера).
+            packet = from_server.recv() => match packet {
+                Some(packet) => {
+                    if let Some(client) = client {
+                        let _ = front.send_to(&packet, client).await;
+                    }
+                }
+                None => return,
+            },
+            _ = &mut idle => break,
         }
+        idle.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE);
+    }
+    log::debug!("канал клиента {token}: простой, закрыт");
+    sessions.lock().unwrap().remove(&token);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Канал клиента без пакетов дольше `SESSION_IDLE` убирается и на сервере, и на релее.
+    #[tokio::test(start_paused = true)]
+    async fn idle_client_channels_are_forgotten() {
+        let bind = || UdpSocket::bind(("127.0.0.1", 0));
+
+        let relays = Arc::new(Relays::default());
+        let (to_hole, from_relay) = mpsc::channel(1);
+        relays.inner.lock().unwrap().sessions.insert(7, to_hole);
+        let server_side = tokio::spawn(pump(relays.clone(), "релей".to_string(), 7, bind().await.unwrap(), from_relay));
+
+        let sessions = Sessions::default();
+        let (to_client, from_server) = mpsc::channel(1);
+        sessions.lock().unwrap().insert(7, to_client);
+        let (lease, front) = lease_and_bind(&PortPool::new(29000..=29099)).await.unwrap();
+        let relay_side = tokio::spawn(forward(front, lease, 7, Vec::new(), from_server, sessions.clone()));
+
+        tokio::time::sleep(SESSION_IDLE - Duration::from_secs(1)).await;
+        assert_eq!((relays.inner.lock().unwrap().sessions.len(), sessions.lock().unwrap().len()), (1, 1));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        server_side.await.unwrap();
+        relay_side.await.unwrap();
+        assert_eq!((relays.inner.lock().unwrap().sessions.len(), sessions.lock().unwrap().len()), (0, 0));
     }
 }

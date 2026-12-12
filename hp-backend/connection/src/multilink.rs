@@ -80,6 +80,16 @@ pub struct Incoming {
     pub order: Option<(u32, u64)>,
 }
 
+/// Пакет канала клиента, пересланный релеем или сервером (`vps::relay`).
+#[derive(Debug)]
+pub struct Relayed {
+    pub token: u16,
+    pub packet: Packet,
+}
+
+/// Сколько пересланных пакетов держим, пока их не забрали.
+const RELAYED_CHANNEL_CAPACITY: usize = 1024;
+
 /// Служебное сообщение между пирами (не данные): запрос и выдача адреса в туннеле.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Control {
@@ -625,9 +635,9 @@ pub struct MultiLinkOptions {
     /// Номер интерфейса, к которому привязать сокеты слотов (Linux: без него сокет с адресом
     /// физического адаптера всё равно ушёл бы по маршруту по умолчанию — в VPN); см. `bind`.
     pub bind_ifindex: Option<u32>,
-    /// VPS-клиент: каждая дыра знакомится со своего нового порта, а не с одного общего. Нужно
-    /// каналам «сервер — релей»: фильтр на пути может навсегда запомнить пару портов.
-    pub fresh_knock_port: bool,
+    /// Набор «сервер — релей» (`vps::relay`): по нему ходят кадры каналов клиентов, а VPS-клиент
+    /// знакомится каждой дырой с нового порта (фильтр на пути может запомнить пару портов).
+    pub relay_channel: bool,
     /// Динамический набор дыр (VPS-режим): сколько держать и как менять (`holes::plan`). P2P
     /// работает на фиксированных слотах `0..TARGET_LINKS` и это поле игнорирует.
     pub pool: PoolPolicy,
@@ -650,7 +660,7 @@ impl Default for MultiLinkOptions {
             reorder_clients: true,
             bind_ip: None,
             bind_ifindex: None,
-            fresh_knock_port: false,
+            relay_channel: false,
             pool: PoolPolicy::default(),
             hole_age: DEFAULT_HOLE_AGE,
         }
@@ -703,6 +713,7 @@ pub struct MultiLink {
     /// VPS-режим: набор дыр динамический (`holes::plan`), иначе фиксированные слоты `0..TARGET_LINKS`.
     dynamic: bool,
     control_rx: Mutex<Option<mpsc::Receiver<Control>>>,
+    relayed_rx: Mutex<Option<mpsc::Receiver<Relayed>>>,
     state: Arc<StateTracker>,
     /// Текущее ожидание буфера порядка (обновляется раз в 30 с из `control_loop`); см. `LinkStatus`.
     reorder_wait_ms: Arc<AtomicU32>,
@@ -741,6 +752,7 @@ impl MultiLink {
         let (events_tx, events_rx) = mpsc::channel::<LinkEvent>(64);
         let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(64);
         let (control_tx, control_rx) = mpsc::channel::<Control>(CONTROL_CHANNEL_CAPACITY);
+        let (relayed_tx, relayed_rx) = mpsc::channel::<Relayed>(RELAYED_CHANNEL_CAPACITY);
         let state = Arc::new(StateTracker::new(label.clone()));
 
         // Набор дыр во всех режимах динамический: дыры заводят менеджеры режимов, по одной.
@@ -752,6 +764,7 @@ impl MultiLink {
             events: events_tx.clone(),
             state: state.clone(),
             ctl: ctl.clone(),
+            relay_frames: options.relay_channel,
         };
 
         let bind_ip = options.bind_ip.unwrap_or(IpAddr::from([0, 0, 0, 0]));
@@ -792,7 +805,7 @@ impl MultiLink {
             registry.clone(),
             (ctl.clone(), dynamic),
             (hole_records, relay_tx),
-            (incoming_tx, control_tx),
+            (incoming_tx, control_tx, relayed_tx),
             options,
             reorder_wait_ms.clone(),
             #[cfg(feature = "stats")]
@@ -814,6 +827,7 @@ impl MultiLink {
             ctl,
             dynamic,
             control_rx: Mutex::new(Some(control_rx)),
+            relayed_rx: Mutex::new(Some(relayed_rx)),
             state,
             reorder_wait_ms,
             registration,
@@ -906,6 +920,18 @@ impl MultiLink {
         let link = self.choose_link(0)?;
         link.sender.send_control(control).await;
         Ok(link.slot)
+    }
+
+    /// Пересылает датаграмму канала клиента `token` по одной из живых дыр (релей ↔ сервер).
+    pub async fn send_relayed(&self, token: u16, datagram: &[u8]) -> Result<()> {
+        let link = self.choose_link(0)?;
+        link.sender.send_relayed(token, datagram).await;
+        Ok(())
+    }
+
+    /// Приёмник пересланных пакетов; отдаётся один раз.
+    pub fn take_relayed(&self) -> Option<mpsc::Receiver<Relayed>> {
+        self.relayed_rx.lock().unwrap().take()
     }
 
     /// Релеи, разрешённые сервером (VPS-клиент): `changed()` — когда разрешение появилось, сменилось
@@ -1147,7 +1173,7 @@ async fn control_loop(
     registry: Arc<Mutex<LinkRegistry>>,
     (ctl, dynamic): (HoleCtl, bool),
     (hole_records, relay): (Option<mpsc::Sender<Rendezvous>>, watch::Sender<Option<RelayGrant>>),
-    (incoming, control): (mpsc::Sender<Incoming>, mpsc::Sender<Control>),
+    (incoming, control, relayed): (mpsc::Sender<Incoming>, mpsc::Sender<Control>, mpsc::Sender<Relayed>),
     options: MultiLinkOptions,
     reorder_wait_ms: Arc<AtomicU32>,
     #[cfg(feature = "stats")] stats_cell: Arc<Mutex<Option<hp_stats::StatsHandle>>>,
@@ -1256,6 +1282,10 @@ async fn control_loop(
                 #[cfg(feature = "stats")]
                 observe_pid(&pid_feedback, &time_sync, pid);
                 deliver(&incoming, &mut reorder, Incoming { slot, payload, wrapped: None, order: Some((flow, seq)) }, &mut ready).await;
+            }
+            // Очередь полна — пакет теряется, как и в сети.
+            LinkEvent::PeerRelayed { token, packet } => {
+                let _ = relayed.try_send(Relayed { token, packet });
             }
             LinkEvent::PeerControl(message) => {
                 if control.try_send(message).is_err() {
@@ -1394,6 +1424,8 @@ pub(crate) struct HoleFactory {
     pub events: mpsc::Sender<LinkEvent>,
     state: Arc<StateTracker>,
     pub ctl: HoleCtl,
+    /// Дыры набора «сервер — релей»: принимают кадры каналов клиентов.
+    relay_frames: bool,
 }
 
 impl HoleFactory {
@@ -1413,6 +1445,7 @@ impl HoleFactory {
             dynamic,
             confirm_peer,
             via: None,
+            relay_frames: self.relay_frames,
         }
     }
 }
@@ -1433,6 +1466,7 @@ pub(crate) struct SlotBase {
     confirm_peer: bool,
     /// Через какой релей идёт дыра (VPS): режим ставит до `hold`, видно в статусе и событиях.
     pub via: Option<Arc<str>>,
+    pub relay_frames: bool,
 }
 
 impl Drop for SlotBase {
@@ -1742,7 +1776,7 @@ mod tests {
             Arc::new(Mutex::new(LinkRegistry::default())),
             (HoleCtl::default(), false),
             (None, watch::channel(None).0),
-            (incoming_tx, mpsc::channel(4).0),
+            (incoming_tx, mpsc::channel(4).0, mpsc::channel(4).0),
             MultiLinkOptions { reorder_wait: wait, ..MultiLinkOptions::default() },
             Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "stats")]
@@ -1784,7 +1818,7 @@ mod tests {
             Arc::new(Mutex::new(LinkRegistry::default())),
             (HoleCtl::default(), false),
             (None, watch::channel(None).0),
-            (incoming_tx, mpsc::channel(4).0),
+            (incoming_tx, mpsc::channel(4).0, mpsc::channel(4).0),
             MultiLinkOptions { reorder_wait: Duration::ZERO, ..MultiLinkOptions::default() },
             Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "stats")]
@@ -1825,7 +1859,7 @@ mod tests {
             Arc::new(Mutex::new(LinkRegistry::default())),
             (HoleCtl::default(), false),
             (None, watch::channel(None).0),
-            (incoming_tx, mpsc::channel(4).0),
+            (incoming_tx, mpsc::channel(4).0, mpsc::channel(4).0),
             MultiLinkOptions { reorder_wait: Duration::ZERO, ..MultiLinkOptions::default() },
             Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "stats")]
@@ -1865,7 +1899,7 @@ mod tests {
             Arc::new(Mutex::new(LinkRegistry::default())),
             (HoleCtl::default(), false),
             (None, watch::channel(None).0),
-            (incoming_tx, mpsc::channel(4).0),
+            (incoming_tx, mpsc::channel(4).0, mpsc::channel(4).0),
             MultiLinkOptions { reorder_wait: Duration::from_millis(500), reorder_clients: false, ..MultiLinkOptions::default() },
             Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "stats")]

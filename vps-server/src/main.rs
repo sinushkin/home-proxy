@@ -36,7 +36,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use connection::auth::peer_name;
 use connection::discovery::Discovery;
-use connection::multilink::MultiLinkOptions;
 use connection::vps;
 use hp_server::settings::Settings;
 use hp_server::{Peer, PeerChange};
@@ -179,7 +178,7 @@ async fn run(settings: Settings) -> Result<()> {
     // Релеи приходят сами; держим их подключения всё время работы.
     let mut relays = Vec::new();
     for (relay_id, target) in relay_list(&settings) {
-        relays.push(vps::relay::connect(&bootstrap, public_ip, server_id, relay_id, target, MultiLinkOptions::default()).await?);
+        relays.push(vps::relay::connect(&bootstrap, public_ip, server_id, relay_id, target, vps::relay::link_options()).await?);
     }
     if !relays.is_empty() {
         log::info!("vps-server: релеев {}, доля новых дыр клиентов через них {share}%", relays.len());

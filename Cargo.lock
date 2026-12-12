@@ -770,6 +770,7 @@ dependencies = [
  "anyhow",
  "chacha20poly1305",
  "hmac",
+ "hp-logging",
  "hp-stats",
  "libc",
  "log",

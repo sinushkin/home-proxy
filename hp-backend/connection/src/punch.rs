@@ -70,6 +70,8 @@ pub struct PeerLinkStat {
 /// События с дыры, которые `receive_loop` отдаёт менеджеру.
 #[derive(Debug)]
 pub enum LinkEvent {
+    /// Релей ↔ сервер: пакет канала клиента `token` как есть (кадр `send_relayed`).
+    PeerRelayed { token: u16, packet: Packet },
     /// Пришла статистика пира по всем его дырам.
     PeerStats(Vec<PeerLinkStat>),
     /// Пир просит удалить линк по этому слоту (он пробивает дыру заново).
@@ -99,6 +101,25 @@ pub enum LinkEvent {
     PeerRelayOffer(crate::proto::RelayOffer),
 }
 
+/// Кадр пакета клиента в канале «релей — сервер»: 2 байта номера канала клиента (под той же
+/// XOR-маской), дальше датаграмма как есть. Какому клиенту принадлежит номер, стороны договорились
+/// заранее (`RelayOpen`/`RelayReady`). Своей подписи нет: пакет подписан клиентом и сервером
+/// насквозь; кадром считается пакет с не сошедшейся подписью с текущего адреса пира, и только на
+/// каналах релея. Короткий заголовок — чтобы пакет полного размера не фрагментировался.
+const RELAYED_HEADER: usize = 2;
+/// Самый большой UDP-пакет без фрагментации: 1500 минус заголовки IPv4 и UDP.
+const MAX_UDP: usize = 1472;
+/// Самая длинная датаграмма клиента, которую можно переслать кадром.
+pub const MAX_RELAYED: usize = MAX_UDP - RELAYED_HEADER;
+
+/// Номер канала клиента и его датаграмма из кадра.
+fn parse_relayed<'a>(packet: &'a [u8], key: &codec::XorKey) -> Option<(u16, &'a [u8])> {
+    let (header, datagram) = packet.split_at_checked(RELAYED_HEADER)?;
+    let mut token: [u8; RELAYED_HEADER] = header.try_into().ok()?;
+    codec::mask(&mut token, key);
+    (!datagram.is_empty()).then(|| (u16::from_be_bytes(token), datagram))
+}
+
 #[derive(Clone, Debug)]
 pub struct PunchConfig {
     /// Сколько лишних портов пробуем за пределами `[min(a, b), max(a, b)]`.
@@ -107,6 +128,8 @@ pub struct PunchConfig {
     /// Связь считается потерянной, если столько времени не было ни одного
     /// валидного пакета от пира (см. `PeerLink::lost`).
     pub keepalive_timeout: Duration,
+    /// Канал релея: принимать кадры каналов клиентов (`send_relayed`).
+    pub relay_frames: bool,
 }
 
 impl Default for PunchConfig {
@@ -115,6 +138,7 @@ impl Default for PunchConfig {
             margin: 1000,
             punch_interval: Duration::from_millis(50),
             keepalive_timeout: Duration::from_secs(15),
+            relay_frames: false,
         }
     }
 }
@@ -287,6 +311,20 @@ impl LinkSender {
         }
     }
 
+    /// Релей ↔ сервер: переслать датаграмму канала клиента `token`.
+    pub async fn send_relayed(&self, token: u16, datagram: &[u8]) {
+        if datagram.len() > MAX_RELAYED {
+            log::debug!("слот {}: {} байт клиента не влезают в кадр", self.identity.slot, datagram.len());
+            return;
+        }
+        let mut buf = [0u8; PACKET_CAP];
+        buf[..RELAYED_HEADER].copy_from_slice(&token.to_be_bytes());
+        codec::mask(&mut buf[..RELAYED_HEADER], &self.keys.xor);
+        let n = RELAYED_HEADER + datagram.len();
+        buf[RELAYED_HEADER..n].copy_from_slice(datagram);
+        self.send_raw(&buf[..n]).await;
+    }
+
     /// Отправить нашу статистику по всем дырам.
     pub async fn send_stats(&self, links: Vec<crate::proto::LinkStat>) {
         self.send_lite(lite::Payload::Stats(Stats { links })).await;
@@ -456,6 +494,7 @@ pub async fn establish(
         stats.clone(),
         confirmed.clone(),
         events,
+        config.relay_frames,
     )));
 
     let sweep_socket = socket.clone();
@@ -551,6 +590,7 @@ async fn receive_loop(
     stats: Arc<LinkStats>,
     confirmed: Arc<AtomicBool>,
     events: mpsc::Sender<LinkEvent>,
+    relay_frames: bool,
 ) {
     let expected_from = peer_name(&identity.peer_id);
     let mut buf = [0u8; 1500];
@@ -564,6 +604,16 @@ async fn receive_loop(
         // Пакет данных разбираем без выделения памяти (`wire`), остальное — prost'ом.
         codec::mask(&mut buf[..n], &recv_keys.xor);
         let Some(len) = recv_keys.opener.open(&buf[..n]) else {
+            // Не служебный пакет: на канале релея это кадр клиента, если пришёл с адреса пира.
+            if relay_frames && *endpoint.borrow() == Some(from) {
+                codec::mask(&mut buf[..n], &recv_keys.xor); // XOR обратим: возвращаем как пришло
+                if let Some((token, datagram)) = parse_relayed(&buf[..n], &recv_keys.xor) {
+                    stats.received.fetch_add(1, Ordering::Relaxed);
+                    if let Some(packet) = Packet::copy_from(datagram) {
+                        let _ = events.send(LinkEvent::PeerRelayed { token, packet }).await;
+                    }
+                }
+            }
             continue;
         };
         let message = &buf[AUTH_LEN..AUTH_LEN + len];
@@ -754,6 +804,7 @@ mod tests {
             margin: 0,
             punch_interval: Duration::from_millis(1),
             keepalive_timeout: Duration::from_millis(200),
+            relay_frames: false,
         }
     }
 

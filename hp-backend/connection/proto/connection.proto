@@ -281,13 +281,11 @@ message RelayReply {
 // Сервер → релей: заведи сессию — порт для клиента, пересылка на порт дыры сервера `server_port`.
 message RelayOpen {
   uint32 token = 1;
-  uint32 server_port = 2;
+  reserved 2;
 }
 
 // Релей → сервер: сессия `token` заведена, порт для клиента — `port`.
 message RelayReady {
   uint32 token = 1;
   uint32 port = 2;
-  // Порт, с которого релей пойдёт на порт дыры сервера: сервер пишет на него первым (0 — не сообщён).
-  uint32 server_side_port = 3;
 }

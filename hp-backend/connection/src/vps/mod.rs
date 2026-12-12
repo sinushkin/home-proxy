@@ -119,9 +119,6 @@ const COMMAND_QUEUE: usize = 16;
 /// Очередь запросов знакомства к актору клиента: запросов ~по одному в секунду на слот.
 const KNOCK_QUEUE: usize = 64;
 
-/// Сколько пустых пакетов сервер шлёт на исходящий порт сессии релея, чтобы начать поток первым.
-const PRIME_PACKETS: usize = 3;
-
 /// Сколько раз пробуем занять случайный порт из диапазона, прежде чем сдаться.
 const BIND_ATTEMPTS: usize = 64;
 
@@ -717,15 +714,7 @@ impl ServerHole {
         let endpoint = match &self.relay {
             None => SocketAddr::new(self.public_ip, port),
             Some((relays, name)) => match relays.open(name, port).await {
-                Some((endpoint, back)) => {
-                    // Первым по паре «релей — наш порт» пишем мы: на пути может стоять фильтр,
-                    // пропускающий только поток, начатый сервером. Делаем это до ответа клиенту —
-                    // раньше релею нечего пересылать.
-                    if let Some(back) = back {
-                        for _ in 0..PRIME_PACKETS {
-                            let _ = socket.send_to(&Uuid::new_v4().into_bytes(), back).await;
-                        }
-                    }
+                Some(endpoint) => {
                     log::info!("{label}дыра {slot}: через релей {name}, клиенту — {endpoint}");
                     self.base.via = Some(Arc::from(name.as_str()));
                     endpoint
@@ -745,7 +734,7 @@ impl ServerHole {
             port,
             Vec::new(), // пассивно: отвечаем туда, откуда придёт клиент
             self.pair.identity(slot, my_session, client),
-            PunchConfig::default(),
+            PunchConfig { relay_frames: self.base.relay_frames, ..PunchConfig::default() },
             self.base.events.clone(),
         );
         let link = tokio::select! {
@@ -1182,7 +1171,7 @@ impl ClientHole {
                 port,
                 vec![target],
                 self.pair.identity(slot, my_session, offer.session_id),
-                PunchConfig { margin: 0, ..PunchConfig::default() },
+                PunchConfig { margin: 0, relay_frames: self.base.relay_frames, ..PunchConfig::default() },
                 self.base.events.clone(),
             );
             tokio::select! {

@@ -111,7 +111,7 @@ async fn start_vps_client(server: IpAddr, knock_ports: std::ops::RangeInclusive<
                 pair: vps_pair(&ctx),
                 bind_ip: ctx.bind_ip,
                 bind_ifindex: ctx.options.bind_ifindex,
-                fresh_knock_port: ctx.options.fresh_knock_port,
+                fresh_knock_port: ctx.options.relay_channel,
                 pool: ctx.options.pool,
                 hole_age: ctx.options.hole_age,
                 relay: ctx.relay.clone(),
